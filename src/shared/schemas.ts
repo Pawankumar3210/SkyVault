@@ -92,6 +92,7 @@ export const DocumentMetaSchema = z.object({
   tags: tags.optional(),
   description: optionalText(2000).optional(),
   headerBase64: z.string().max(256).optional(),
+  checksumSha256: z.string().regex(/^[a-f0-9]{64}$/, 'Use a lowercase SHA-256 checksum.').nullable().optional(),
 });
 
 export const TemplateInputSchema = z.object({

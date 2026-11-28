@@ -1,3 +1,5 @@
+import type { Role } from './roles';
+
 export const WORK_TYPES = ['project', 'assignment', 'lab'] as const;
 export type WorkType = (typeof WORK_TYPES)[number];
 
@@ -146,6 +148,8 @@ export interface DocumentRecord {
   mimeType: string;
   sizeBytes: number;
   version: number;
+  checksumSha256?: string | null;
+  pendingChecksumSha256?: string | null;
   uploadedByLabel: string;
   uploadedByMemberId: string | null;
   tags: string[];
@@ -173,6 +177,11 @@ export interface DocumentVersion {
   sizeBytes: number;
   mimeType: string;
   originalName: string;
+  checksumSha256?: string | null;
+  category?: DocumentCategory;
+  subjectId?: string | null;
+  workItemId?: string | null;
+  objectVersion?: number | null;
   uploadedByLabel: string;
   createdAt: string;
 }
@@ -240,7 +249,8 @@ export interface Activity {
   description: string;
   actorMemberId: string | null;
   actorDisplayName: string;
-  identityVerified: false;
+  identityVerified: boolean;
+  actorRole?: Role;
   relatedEntityType: string;
   relatedEntityId: string;
   relatedSubjectId: string | null;
@@ -311,7 +321,13 @@ export interface WorkspaceBackup {
   reason: string;
   createdAt: string;
   expiresAt: string;
-  snapshot: WorkspaceSnapshot;
+  snapshot?: WorkspaceSnapshot;
+  archivePrefix?: string;
+  manifestPath?: string;
+  checksumSha256?: string | null;
+  includeBytes?: boolean;
+  fileCount?: number;
+  byteCount?: number;
 }
 
 export interface SearchHit {

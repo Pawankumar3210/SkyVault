@@ -1,4 +1,10 @@
+import type { Role } from './roles';
 import type { Activity, ActivityEvent, ActorContext, SearchHit, WorkspaceExport, WorkspaceSnapshot } from './types';
+
+export interface VerifiedActorContext extends ActorContext {
+  identityVerified?: boolean;
+  actorRole?: Role;
+}
 
 export function createId(prefix: string): string {
   const value = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -19,8 +25,10 @@ export function actorFrom(input: ActorContext | undefined, memberName?: string |
 export function makeActivity(input: {
   eventType: ActivityEvent;
   description: string;
-  actor: ActorContext | undefined;
+  actor: VerifiedActorContext | undefined;
   actorName?: string | null;
+  identityVerified?: boolean;
+  actorRole?: Role;
   relatedEntityType: string;
   relatedEntityId: string;
   relatedSubjectId?: string | null;
@@ -28,13 +36,16 @@ export function makeActivity(input: {
   now?: string;
 }): Activity {
   const actor = actorFrom(input.actor, input.actorName);
+  const identityVerified = input.identityVerified ?? input.actor?.identityVerified ?? false;
+  const actorRole = input.actorRole ?? input.actor?.actorRole;
   return {
     id: createId('act'),
     eventType: input.eventType,
     description: input.description,
     actorMemberId: actor.actorMemberId,
     actorDisplayName: actor.actorDisplayName,
-    identityVerified: false,
+    identityVerified,
+    ...(identityVerified && actorRole ? { actorRole } : {}),
     relatedEntityType: input.relatedEntityType,
     relatedEntityId: input.relatedEntityId,
     relatedSubjectId: input.relatedSubjectId ?? null,

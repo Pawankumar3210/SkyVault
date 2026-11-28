@@ -125,6 +125,8 @@ export function newDocument(
     mimeType: input.mimeType ?? 'application/octet-stream',
     sizeBytes: input.sizeBytes,
     version: 1,
+    checksumSha256: null,
+    pendingChecksumSha256: input.checksumSha256 ?? null,
     uploadedByLabel: input.actor.displayName || 'Unassigned actor',
     uploadedByMemberId: input.actor.memberId ?? null,
     tags: input.tags ?? [],

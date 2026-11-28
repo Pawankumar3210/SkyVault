@@ -1,5 +1,6 @@
-export interface AppConfig {
-  mode: 'demo' | 'cloud';
+import { parseInviteCodes, type AuthSettings, type InviteRecord } from './auth';
+
+export interface AppConfig extends AuthSettings {
   nodeEnv: string;
   port: number;
   projectId: string;
@@ -14,6 +15,12 @@ export interface AppConfig {
   maxRetainedVersions: number;
   pendingUploadTtlSeconds: number;
   backupRetentionDays: number;
+  backupIncludeBytes: boolean;
+  backupVersioningRequired: boolean;
+  auditRetentionDays: number;
+  perPrincipalRateLimit: number;
+  authRequired: boolean;
+  invites: InviteRecord[];
   corsOrigins: string[];
   problems: string[];
 }
@@ -23,11 +30,23 @@ function numberFrom(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function booleanFrom(value: string | undefined, fallback: boolean): boolean {
+  const parsed = value?.trim().toLowerCase();
+  if (parsed === 'true') return true;
+  if (parsed === 'false') return false;
+  return fallback;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const mode = env.APP_MODE === 'cloud' ? 'cloud' : 'demo';
   const problems: string[] = [];
   const credentialsJson = env.GOOGLE_APPLICATION_CREDENTIALS_JSON?.trim() ?? '';
+  const authFlag = env.AUTH_REQUIRED?.trim().toLowerCase();
+  const authRequired = mode === 'cloud' && authFlag !== 'false';
+  const invites = mode === 'cloud' ? parseInviteCodes(env.INVITE_CODES, problems) : [];
   if (mode === 'cloud') {
+    if (authFlag && authFlag !== 'true' && authFlag !== 'false') problems.push('AUTH_REQUIRED must be true or false.');
+    if (authRequired && invites.length === 0) problems.push('AUTH_REQUIRED is enabled but INVITE_CODES has no valid invite codes.');
     if (!env.GCP_PROJECT_ID?.trim()) problems.push('GCP_PROJECT_ID is missing.');
     if (!env.GCS_BUCKET_NAME?.trim()) problems.push('GCS_BUCKET_NAME is missing.');
     if (!credentialsJson) problems.push('GOOGLE_APPLICATION_CREDENTIALS_JSON is missing.');
@@ -58,6 +77,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxRetainedVersions: numberFrom(env.MAX_RETAINED_VERSIONS, 5),
     pendingUploadTtlSeconds: numberFrom(env.PENDING_UPLOAD_TTL_SECONDS, 3600),
     backupRetentionDays: numberFrom(env.BACKUP_RETENTION_DAYS, 7),
+    backupIncludeBytes: booleanFrom(env.BACKUP_INCLUDE_BYTES, true),
+    backupVersioningRequired: booleanFrom(env.BACKUP_VERSIONING_REQUIRED, false),
+    auditRetentionDays: numberFrom(env.AUDIT_RETENTION_DAYS, 30),
+    perPrincipalRateLimit: numberFrom(env.PER_PRINCIPAL_RATE_LIMIT, 60),
+    authRequired,
+    invites,
     corsOrigins: (env.CORS_ALLOWED_ORIGIN ?? '')
       .split(',')
       .map((origin) => origin.trim())

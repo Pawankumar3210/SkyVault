@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { BookOpen, Check, CheckSquare, CloudUpload, FileText, FolderKanban, ListTodo, ShieldAlert, Users } from 'lucide-react';
+import { BookOpen, Check, CheckSquare, CloudUpload, FileText, FolderKanban, ListTodo, ShieldAlert, ShieldCheck, Users } from 'lucide-react';
 import { buildAnalytics } from '@shared/analytics';
 import { zonedDateKey } from '@shared/dates';
 import { formatBytes, inspectFile } from '@shared/files';
@@ -14,9 +14,13 @@ import { getDemoFile, isDemoMode, loadWorkspace, putDemoFile, resetDemoWorkspace
 import type { DeleteKind, ModalKind, ModalTarget, Section, WorkView } from './contracts';
 import { sectionTitles, Shell, type SearchHit } from './components/shell';
 import { RecordForm } from './components/forms';
-import { Button, EmptyState, Modal } from './components/ui';
+import { AccessGate, Button, ConflictDialog, EmptyState, Modal } from './components/ui';
 import { Activity, Compass } from 'lucide-react';
-import { enqueueCloudMutation, listCloudMutations, removeCloudMutation, request, WorkspaceError } from './services/workspace';
+import {
+  clearInviteToken, enqueueCloudMutation, enqueueFileUpload, getInviteToken, isUnauthorized, listCloudMutations, listFileUploads,
+  recordFileUploadAttempt, recordMutationAttempt, removeCloudMutation, removeFileUpload, request, setInviteToken, sha256Hex, WorkspaceError,
+  type ConflictDetails,
+} from './services/workspace';
 
 const Dashboard = lazy(() => import('./pages/dashboard').then((module) => ({ default: module.Dashboard })));
 const WorkDetail = lazy(() => import('./pages/work').then((module) => ({ default: module.WorkDetail })));
@@ -34,12 +38,37 @@ const SettingsPage = lazy(() => import('./pages/system').then((module) => ({ def
 
 const sections: Section[] = ['home', 'projects', 'assignments', 'labs', 'subjects', 'team', 'vault', 'templates', 'checklists', 'calendar', 'analytics', 'archive', 'settings', 'activity'];
 
+interface AuthInfo { required: boolean; roles: string[]; methods: string[] }
+interface InviteIdentity { role: string; memberId?: string; label: string; principalKey: string }
+interface ConflictState { path: string; method: string; body: string; label?: string; details: ConflictDetails }
+
+const prefetchLoaders: Partial<Record<Section, () => Promise<unknown>>> = {
+  home: () => import('./pages/dashboard'),
+  projects: () => import('./pages/work'),
+  assignments: () => import('./pages/work'),
+  labs: () => import('./pages/work'),
+  subjects: () => import('./pages/subjects'),
+  team: () => import('./pages/team'),
+  vault: () => import('./pages/vault'),
+  templates: () => import('./pages/templates'),
+  checklists: () => import('./pages/templates'),
+  calendar: () => import('./pages/activity'),
+  activity: () => import('./pages/activity'),
+  analytics: () => import('./pages/analytics'),
+  archive: () => import('./pages/system'),
+  settings: () => import('./pages/system'),
+};
+
+function isPermanentMutationError(cause: unknown): boolean {
+  return cause instanceof WorkspaceError && cause.status >= 400 && cause.status < 500 && ![401, 403, 409, 429].includes(cause.status) && cause.code !== 'NETWORK_ERROR';
+}
+
 interface ToastMessage {
   message: string;
   action?: { label: string; onClick: () => void };
 }
 
-function putSignedFile(url: string, file: File, mimeType: string, onProgress: (percentage: number) => void) {
+function putSignedFile(url: string, file: Blob, mimeType: string, onProgress: (percentage: number) => void) {
   return new Promise<void>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', url);
@@ -74,12 +103,22 @@ export function App() {
   const [projectView, setProjectView] = useState<WorkView>('list');
   const [busy, setBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [auth, setAuth] = useState<AuthInfo | null>(null);
+  const [authReady, setAuthReady] = useState(() => isDemoMode());
+  const [identity, setIdentity] = useState<InviteIdentity | null>(null);
+  const [gateError, setGateError] = useState('');
+  const [gateBusy, setGateBusy] = useState(false);
+  const [conflict, setConflict] = useState<ConflictState | null>(null);
+  const [queuedCount, setQueuedCount] = useState(0);
+  const [syncing, setSyncing] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
   const demo = isDemoMode();
+  const viewer = !demo && identity?.role === 'viewer';
   const snapshotRef = useRef<WorkspaceSnapshot | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
   const replaying = useRef(false);
+  const prefetched = useRef(new Set<string>());
 
   const path = location.pathname.split('/').filter(Boolean);
   const activeSection: Section = path[0] === 'work' ? 'projects' : sections.includes(path[0] as Section) ? path[0] as Section : 'home';
@@ -94,6 +133,14 @@ export function App() {
     if (isMobileViewport) setMobileNav((value) => !value);
     else setSidebarCollapsed((value) => !value);
   }, [isMobileViewport]);
+  const selectedActor = snapshot?.members.find((member) => member.id === actorId && !member.isDeleted);
+  const reportedActor = useMemo(() => ({ memberId: actorId || undefined, displayName: selectedActor?.name ?? '' }), [actorId, selectedActor?.name]);
+  const handleUnauthorized = useCallback(() => {
+    clearInviteToken();
+    setIdentity(null);
+    setAuth((current) => current?.required ? current : { required: true, roles: [], methods: ['invite-code'] });
+    setGateError('Your invite code is no longer valid. Verify again to continue.');
+  }, []);
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
@@ -101,29 +148,116 @@ export function App() {
       snapshotRef.current = next;
       setSnapshot(next);
       setError('');
-    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not load the workspace.'); }
+    } catch (cause) {
+      if (!demo && isUnauthorized(cause)) handleUnauthorized();
+      else setError(cause instanceof Error ? cause.message : 'Could not load the workspace.');
+    }
     finally { setLoading(false); }
-  }, []);
-
+  }, [demo, handleUnauthorized]);
+  const updateQueuedCount = useCallback(async () => {
+    if (demo) { setQueuedCount(0); return; }
+    const [mutations, files] = await Promise.all([listCloudMutations(), listFileUploads()]);
+    setQueuedCount(mutations.length + files.length);
+  }, [demo]);
+  const readAccess = useCallback(async () => {
+    if (demo) return;
+    try {
+      const health = await request<{ auth?: AuthInfo }>('/health');
+      const info = health.auth ?? { required: false, roles: [], methods: ['invite-code'] };
+      setAuth(info);
+      if (info.required) {
+        try {
+          setIdentity(await request<InviteIdentity>('/auth/me'));
+        } catch (cause) {
+          if (isUnauthorized(cause)) { clearInviteToken(); setIdentity(null); }
+          else setError(cause instanceof Error ? cause.message : 'Could not verify access.');
+        }
+      }
+    } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not read workspace access settings.'); }
+    finally { setAuthReady(true); }
+  }, [demo]);
   const replayQueued = useCallback(async () => {
     if (demo || replaying.current || !navigator.onLine) return;
     replaying.current = true;
+    setSyncing(true);
     try {
-      const queued = await listCloudMutations();
-      for (const item of queued.sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+      const [mutations, files] = await Promise.all([listCloudMutations(), listFileUploads()]);
+      await updateQueuedCount();
+      for (const item of mutations.sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
         try {
           await request(item.path, { method: item.method, body: item.body });
           await removeCloudMutation(item.id);
         } catch (cause) {
-          if (cause instanceof WorkspaceError && cause.code === 'NETWORK_ERROR') break;
-          await removeCloudMutation(item.id);
+          if (isUnauthorized(cause)) { handleUnauthorized(); break; }
+          if (cause instanceof WorkspaceError && (cause.code === 'NETWORK_ERROR' || cause.status === 429)) break;
+          if (cause instanceof WorkspaceError && cause.code === 'CONFLICT') {
+            await refresh();
+            setConflict({ path: item.path, method: item.method, body: item.body, label: item.label, details: cause.details ?? {} });
+            continue;
+          }
+          await recordMutationAttempt(item.id, cause instanceof Error ? cause.message : 'Sync failed');
+          if (isPermanentMutationError(cause)) await removeCloudMutation(item.id);
+        }
+      }
+      for (const file of files.sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+        try {
+          const metadata = { ...file.metadata };
+          const kind = metadata.kind;
+          const documentId = metadata.documentId;
+          delete metadata.kind;
+          delete metadata.documentId;
+          const replacing = kind === 'replace' && typeof documentId === 'string';
+          const prepared = await request<{ document?: DocumentRecord; uploadUrl: string }>(replacing ? `/documents/${documentId}/replace-url` : '/documents/upload-url', {
+            method: 'POST', body: JSON.stringify({ ...metadata, actor: reportedActor }),
+          });
+          await putSignedFile(prepared.uploadUrl, file.blob, String(metadata.mimeType ?? file.blob.type), () => {});
+          const completeId = replacing ? documentId : prepared.document?.id;
+          if (!completeId) throw new Error('The queued upload has no document id.');
+          await request(`/documents/${completeId}/complete`, { method: 'POST', body: JSON.stringify({ actor: reportedActor }) });
+          await removeFileUpload(file.id);
+        } catch (cause) {
+          if (isUnauthorized(cause)) { handleUnauthorized(); break; }
+          if (cause instanceof WorkspaceError && (cause.code === 'NETWORK_ERROR' || cause.status === 429)) break;
+          await recordFileUploadAttempt(file.id, cause instanceof Error ? cause.message : 'Upload failed');
+          if (isPermanentMutationError(cause)) await removeFileUpload(file.id);
         }
       }
       await refresh();
-    } finally { replaying.current = false; }
-  }, [demo, refresh]);
+    } finally {
+      replaying.current = false;
+      setSyncing(false);
+      await updateQueuedCount();
+    }
+  }, [demo, handleUnauthorized, refresh, reportedActor, updateQueuedCount]);
+  const prefetch = useCallback((section: Section) => {
+    const loader = prefetchLoaders[section];
+    if (!loader || prefetched.current.has(section)) return;
+    prefetched.current.add(section);
+    void loader().catch(() => prefetched.current.delete(section));
+  }, []);
+  const prefetchPath = useCallback((href: string) => {
+    const first = href.split('/').filter(Boolean)[0] as Section;
+    if (first) prefetch(first);
+  }, [prefetch]);
+  const verifyInvite = useCallback(async (code: string) => {
+    setGateBusy(true);
+    setGateError('');
+    try {
+      setInviteToken(code);
+      const verified = await request<InviteIdentity>('/auth/verify', { method: 'POST', body: JSON.stringify({ code }) });
+      setIdentity(verified);
+      setAuth((current) => current ?? { required: true, roles: [], methods: ['invite-code'] });
+      await refresh();
+      await replayQueued();
+      notify(`Invite verified as ${verified.label}.`);
+    } catch (cause) {
+      clearInviteToken();
+      setIdentity(null);
+      setGateError(cause instanceof Error ? cause.message : 'The invite code could not be verified.');
+    } finally { setGateBusy(false); }
+  }, [notify, refresh, replayQueued]);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => { void (async () => { await readAccess(); await refresh(); })(); }, [readAccess, refresh]);
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
   useEffect(() => {
     const media = window.matchMedia('(max-width: 820px)');
@@ -189,10 +323,7 @@ export function App() {
     }
   }, [demo, notify]);
 
-  const selectedActor = snapshot?.members.find((member) => member.id === actorId && !member.isDeleted);
-  const reportedActor = useMemo(() => ({ memberId: actorId || undefined, displayName: selectedActor?.name ?? '' }), [actorId, selectedActor?.name]);
-
-  const cloudAction = useCallback(async <T,>(apiPath: string, method: string, body?: unknown, message?: string): Promise<T | undefined> => {
+  const cloudAction = useCallback(async <T,>(apiPath: string, method: string, body?: unknown, message?: string, label?: string): Promise<T | undefined> => {
     const payload = body && typeof body === 'object' && !Array.isArray(body) ? { ...(body as Record<string, unknown>), actor: reportedActor } : { actor: reportedActor };
     const serialized = JSON.stringify(payload);
     try {
@@ -201,18 +332,50 @@ export function App() {
       if (message) notify(message);
       return result;
     } catch (cause) {
+      if (isUnauthorized(cause)) { handleUnauthorized(); throw cause; }
       if (cause instanceof WorkspaceError && cause.code === 'NETWORK_ERROR') {
-        await enqueueCloudMutation(apiPath, method, serialized);
+        await enqueueCloudMutation(apiPath, method, serialized, label ?? message);
+        await updateQueuedCount();
         notify('Offline — this change is queued and will sync when the connection returns.');
         return undefined;
       }
       if (cause instanceof WorkspaceError && cause.code === 'CONFLICT') {
         await refresh();
-        throw new WorkspaceError('This record changed elsewhere. The latest version was loaded.', 'CONFLICT', 409);
+        setModal(null);
+        setModalTarget(null);
+        setPendingTemplate(null);
+        setConflict({ path: apiPath, method, body: serialized, label: label ?? message, details: cause.details ?? {} });
+        throw cause;
       }
       throw cause;
     }
-  }, [notify, refresh, reportedActor]);
+  }, [handleUnauthorized, notify, refresh, reportedActor, updateQueuedCount]);
+
+  const retryConflict = useCallback(async () => {
+    if (!conflict) return;
+    setBusy(true);
+    try {
+      const parsed = JSON.parse(conflict.body) as Record<string, unknown>;
+      if (conflict.details.currentUpdatedAt) parsed.expectedUpdatedAt = conflict.details.currentUpdatedAt;
+      const serialized = JSON.stringify(parsed);
+      await request(conflict.path, { method: conflict.method, body: serialized });
+      setConflict(null);
+      await refresh();
+      await updateQueuedCount();
+      notify('Change saved with the latest version.');
+    } catch (cause) {
+      if (isUnauthorized(cause)) { handleUnauthorized(); setConflict(null); }
+      else if (cause instanceof WorkspaceError && cause.code === 'NETWORK_ERROR') {
+        await enqueueCloudMutation(conflict.path, conflict.method, conflict.body, conflict.label);
+        await updateQueuedCount();
+        setConflict(null);
+        notify('Offline — this change is queued and will sync when the connection returns.');
+      } else if (cause instanceof WorkspaceError && cause.code === 'CONFLICT') {
+        await refresh();
+        setConflict({ ...conflict, details: cause.details ?? {} });
+      } else notify(cause instanceof Error ? cause.message : 'Could not retry this change.');
+    } finally { setBusy(false); }
+  }, [conflict, handleUnauthorized, notify, refresh, updateQueuedCount]);
 
   const addActivity = (current: WorkspaceSnapshot, eventType: ActivityRecord['eventType'], description: string, entityType: string, entityId: string, subjectId: string | null = null): ActivityRecord => makeActivity({
     eventType,
@@ -423,40 +586,63 @@ export function App() {
     try {
       for (const file of Array.from(files)) {
         setUploadProgress(0);
-        const head = new Uint8Array(await file.slice(0, 32).arrayBuffer());
-        const inspection = inspectFile(file.name, file.type, head, file.size, snapshot.settings.maxFileSizeMb * 1024 * 1024);
-        if (!inspection.ok) throw new Error(`${file.name}: ${inspection.message}`);
-        const base = {
-          displayName: file.name.replace(/\.[^.]+$/, ''), originalName: file.name, category, mimeType: inspection.mimeType,
-          sizeBytes: file.size, subjectId: null, workItemId: null, description: '', tags: [],
-          headerBase64: btoa(String.fromCharCode(...head)),
-        };
-        const used = snapshot.documents.filter((doc) => doc.status === 'ready' && !doc.isDeleted).reduce((sum, doc) => sum + doc.sizeBytes, 0);
-        if (used + file.size > snapshot.settings.storageSoftLimitMb * 1024 * 1024) notify(`Storage warning: ${formatBytes(used + file.size)} would cross the soft limit.`);
-        if (demo) {
-          const id = createId('doc');
-          const storagePath = `demo/${id}/${file.name}`;
-          const now = new Date().toISOString();
-          const doc: DocumentRecord = {
-            id, ...base, storageObjectPath: storagePath, storageMode: 'indexeddb', templateId: null, version: 1,
-            uploadedByLabel: selectedActor?.name ?? 'Unassigned actor', uploadedByMemberId: actorId || null, status: 'ready',
-            pendingPath: null, pendingOriginalName: null, pendingMimeType: null, pendingSizeBytes: null, lastAccessedAt: null,
-            isDemo: true, isArchived: false, archivedAt: null, isDeleted: false, deletedAt: null, createdAt: now, updatedAt: now,
+        try {
+          const head = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+          const inspection = inspectFile(file.name, file.type, head, file.size, snapshot.settings.maxFileSizeMb * 1024 * 1024);
+          if (!inspection.ok) throw new Error(inspection.message);
+          const checksumSha256 = demo ? undefined : await sha256Hex(file);
+          const base = {
+            displayName: file.name.replace(/\.[^.]+$/, ''), originalName: file.name, category, mimeType: inspection.mimeType,
+            sizeBytes: file.size, subjectId: null, workItemId: null, description: '', tags: [],
+            headerBase64: btoa(String.fromCharCode(...head)), ...(checksumSha256 ? { checksumSha256 } : {}),
           };
-          await putDemoFile(storagePath, file);
-          await persist({ ...snapshot, documents: [doc, ...snapshot.documents], activities: [addActivity(snapshot, 'document_uploaded', `Uploaded “${doc.displayName}”.`, 'document', doc.id), ...snapshot.activities] }, 'Document uploaded');
-          created.push(doc);
-        } else {
-          const prepared = await request<{ document: DocumentRecord; uploadUrl: string }>('/documents/upload-url', { method: 'POST', body: JSON.stringify({ ...base, actor: reportedActor }) });
-          await putSignedFile(prepared.uploadUrl, file, inspection.mimeType, setUploadProgress);
-          await request(`/documents/${prepared.document.id}/complete`, { method: 'POST', body: JSON.stringify({ actor: reportedActor }) });
-          await refresh();
-          notify(`${file.name} uploaded to Cloud Storage`);
-          created.push(prepared.document);
+          const used = snapshot.documents.filter((doc) => doc.status === 'ready' && !doc.isDeleted).reduce((sum, doc) => sum + doc.sizeBytes, 0);
+          if (used + file.size > snapshot.settings.storageSoftLimitMb * 1024 * 1024) notify(`Storage warning: ${formatBytes(used + file.size)} would cross the soft limit.`);
+          if (demo) {
+            const id = createId('doc');
+            const storagePath = `demo/${id}/${file.name}`;
+            const now = new Date().toISOString();
+            const doc: DocumentRecord = {
+              id, displayName: base.displayName, originalName: base.originalName, category, mimeType: inspection.mimeType,
+              sizeBytes: file.size, storageObjectPath: storagePath, storageMode: 'indexeddb', templateId: null, version: 1,
+              uploadedByLabel: selectedActor?.name ?? 'Unassigned actor', uploadedByMemberId: actorId || null, status: 'ready',
+              pendingPath: null, pendingOriginalName: null, pendingMimeType: null, pendingSizeBytes: null, lastAccessedAt: null,
+              subjectId: null, workItemId: null, description: '', tags: [], isDemo: true, isArchived: false, archivedAt: null,
+              isDeleted: false, deletedAt: null, createdAt: now, updatedAt: now,
+            };
+            await putDemoFile(storagePath, file);
+            await persist({ ...snapshot, documents: [doc, ...snapshot.documents], activities: [addActivity(snapshot, 'document_uploaded', `Uploaded “${doc.displayName}”.`, 'document', doc.id), ...snapshot.activities] }, 'Document uploaded');
+            created.push(doc);
+          } else {
+            if (!navigator.onLine) {
+              await enqueueFileUpload(file, { ...base, kind: 'upload' });
+              await updateQueuedCount();
+              notify(`${file.name} queued for upload — it will sync when online.`);
+              continue;
+            }
+            try {
+              const prepared = await request<{ document: DocumentRecord; uploadUrl: string }>('/documents/upload-url', { method: 'POST', body: JSON.stringify({ ...base, actor: reportedActor }) });
+              await putSignedFile(prepared.uploadUrl, file, inspection.mimeType, setUploadProgress);
+              await request(`/documents/${prepared.document.id}/complete`, { method: 'POST', body: JSON.stringify({ actor: reportedActor }) });
+              await refresh();
+              notify(`${file.name} uploaded to Cloud Storage`);
+              created.push(prepared.document);
+            } catch (cause) {
+              if (cause instanceof WorkspaceError && (cause.code === 'NETWORK_ERROR' || cause.status === 429)) {
+                await enqueueFileUpload(file, { ...base, kind: 'upload' });
+                await updateQueuedCount();
+                notify(`${file.name} queued for upload — it will sync when online.`);
+                continue;
+              }
+              throw cause;
+            }
+          }
+        } catch (cause) {
+          if (isUnauthorized(cause)) handleUnauthorized();
+          notify(`${file.name}: ${cause instanceof Error ? cause.message : 'Upload failed.'}`);
         }
       }
-    } catch (cause) { notify(cause instanceof Error ? cause.message : 'Upload failed.'); }
-    finally { setBusy(false); setUploadProgress(0); }
+    } finally { setBusy(false); setUploadProgress(0); }
     return created;
   };
 
@@ -526,18 +712,38 @@ export function App() {
           versions: [version, ...snapshot.versions],
         }, 'New document version uploaded');
       } else {
+        const checksumSha256 = await sha256Hex(file);
         const meta = {
           displayName: doc.displayName, originalName: file.name, category: doc.category, mimeType: inspection.mimeType, sizeBytes: file.size,
           subjectId: doc.subjectId, workItemId: doc.workItemId, description: doc.description, tags: doc.tags,
-          headerBase64: btoa(String.fromCharCode(...head)),
+          headerBase64: btoa(String.fromCharCode(...head)), checksumSha256,
         };
-        const prepared = await request<{ uploadUrl: string }>(`/documents/${doc.id}/replace-url`, { method: 'POST', body: JSON.stringify({ ...meta, actor: reportedActor }) });
-        await putSignedFile(prepared.uploadUrl, file, inspection.mimeType, setUploadProgress);
-        await request(`/documents/${doc.id}/complete`, { method: 'POST', body: JSON.stringify({ actor: reportedActor }) });
-        await refresh();
-        notify('New document version uploaded');
+        if (!navigator.onLine) {
+          await enqueueFileUpload(file, { ...meta, kind: 'replace', documentId: doc.id });
+          await updateQueuedCount();
+          notify('Offline — this new version is queued and will sync when online.');
+          return;
+        }
+        try {
+          const prepared = await request<{ uploadUrl: string }>(`/documents/${doc.id}/replace-url`, { method: 'POST', body: JSON.stringify({ ...meta, actor: reportedActor }) });
+          await putSignedFile(prepared.uploadUrl, file, inspection.mimeType, setUploadProgress);
+          await request(`/documents/${doc.id}/complete`, { method: 'POST', body: JSON.stringify({ actor: reportedActor }) });
+          await refresh();
+          notify('New document version uploaded');
+        } catch (cause) {
+          if (cause instanceof WorkspaceError && (cause.code === 'NETWORK_ERROR' || cause.status === 429)) {
+            await enqueueFileUpload(file, { ...meta, kind: 'replace', documentId: doc.id });
+            await updateQueuedCount();
+            notify('Offline — this new version is queued and will sync when online.');
+            return;
+          }
+          throw cause;
+        }
       }
-    } catch (cause) { notify(cause instanceof Error ? cause.message : 'Replacement failed.'); }
+    } catch (cause) {
+      if (isUnauthorized(cause)) handleUnauthorized();
+      notify(cause instanceof Error ? cause.message : 'Replacement failed.');
+    }
     finally { setBusy(false); setUploadProgress(0); }
   };
 
@@ -573,6 +779,9 @@ export function App() {
     if (demo) await persist({ ...snapshot, subjects: snapshot.subjects.map((row) => row.id === subject.id ? { ...row, isDeleted: false, deletedAt: null, isArchived: false, archivedAt: null } : row) }, 'Subject restored');
     else await cloudAction(`/subjects/${subject.id}/restore`, 'POST', {}, 'Subject restored');
   };
+
+  const restoreMember = async (member: TeamMember) => { await restoreSoftDeleted('member', member); };
+  const restoreTemplate = async (template: TemplateRecord) => { await restoreSoftDeleted('template', template); };
 
   const exportWorkspace = async () => {
     if (!snapshot) return;
@@ -680,61 +889,67 @@ export function App() {
     navigate('/checklists');
   };
 
-  if (loading && !snapshot) return <div className="loading-screen"><div className="orbit-loader"><span /><i /></div><strong>Opening Sky Vault</strong><small>Preparing the Semester 5 workspace…</small></div>;
-  if (!snapshot) return <div className="fatal-screen"><div className="fatal-mark">SV</div><h1>Workspace unavailable</h1><p>{error || 'The workspace could not be loaded.'}</p><Button variant="primary" onClick={() => void refresh()}>Try again</Button></div>;
-
-  const analytics = buildAnalytics(snapshot, new Date());
-  const filteredWork = snapshot.workItems.filter((item) => !item.isDeleted && !item.isArchived
+  const analytics = useMemo(() => snapshot ? buildAnalytics(snapshot, new Date()) : null, [snapshot]);
+  const filteredWork = useMemo(() => snapshot?.workItems.filter((item) => !item.isDeleted && !item.isArchived
     && (activeSection === 'projects' ? item.type === 'project' : activeSection === 'assignments' ? item.type === 'assignment' : item.type === 'lab')
     && (statusFilter === 'all' || item.status === statusFilter || item.priority === statusFilter)
-    && (subjectFilter === 'all' || item.subjectId === subjectFilter));
-  const searchHits: SearchHit[] = searchQuery.trim() ? [
+    && (subjectFilter === 'all' || item.subjectId === subjectFilter)) ?? [], [activeSection, snapshot, statusFilter, subjectFilter]);
+  const searchHits: SearchHit[] = useMemo(() => snapshot && searchQuery.trim() ? [
     ...snapshot.subjects.filter((entry) => !entry.isDeleted && `${entry.name} ${entry.code}`.toLowerCase().includes(searchQuery.toLowerCase())).map((entry) => ({ id: entry.id, title: entry.name, subtitle: entry.code, href: '/subjects', icon: BookOpen })),
     ...snapshot.workItems.filter((entry) => !entry.isDeleted && entry.title.toLowerCase().includes(searchQuery.toLowerCase())).map((entry) => ({ id: entry.id, title: entry.title, subtitle: entry.type, href: `/projects/${entry.id}`, icon: FolderKanban })),
     ...snapshot.members.filter((entry) => !entry.isDeleted && entry.name.toLowerCase().includes(searchQuery.toLowerCase())).map((entry) => ({ id: entry.id, title: entry.name, subtitle: entry.academicRole || 'Teammate', href: '/team', icon: Users })),
     ...snapshot.tasks.filter((entry) => !entry.isDeleted && `${entry.title} ${entry.description}`.toLowerCase().includes(searchQuery.toLowerCase())).map((entry) => ({ id: entry.id, title: entry.title, subtitle: 'Task', href: `/projects/${entry.workItemId}`, icon: CheckSquare })),
     ...snapshot.documents.filter((entry) => !entry.isDeleted && entry.status === 'ready' && `${entry.displayName} ${entry.originalName}`.toLowerCase().includes(searchQuery.toLowerCase())).map((entry) => ({ id: entry.id, title: entry.displayName, subtitle: 'Document', href: '/vault', icon: FileText })),
     ...snapshot.templates.filter((entry) => !entry.isDeleted && entry.name.toLowerCase().includes(searchQuery.toLowerCase())).map((entry) => ({ id: entry.id, title: entry.name, subtitle: 'Template', href: '/templates', icon: ListTodo })),
-  ].slice(0, 8) : [];
+  ].slice(0, 8) : [], [searchQuery, snapshot]);
 
   const openSubjectWork = (id: string) => { setSubjectFilter(id); setStatusFilter('all'); navigate('/projects'); };
+  const loadingScreen = <div className="loading-screen"><div className="orbit-loader"><span /><i /></div><strong>Opening Sky Vault</strong><small>Preparing the Semester 5 workspace…</small></div>;
+  if (!demo && !authReady) return loadingScreen;
+  if (!demo && auth?.required && !identity) return <AccessGate busy={gateBusy} error={gateError} initialCode={getInviteToken() ?? ''} onVerify={(code) => void verifyInvite(code)} />;
+  if (loading && !snapshot) return loadingScreen;
+  if (!snapshot || !analytics) return <div className="fatal-screen"><div className="fatal-mark">SV</div><h1>Workspace unavailable</h1><p>{error || 'The workspace could not be loaded.'}</p><Button variant="primary" onClick={() => void refresh()}>Try again</Button></div>;
 
   return <>
     <a className="skip-link" href="#main-content">Skip to content</a>
     <Shell snapshot={snapshot} section={activeSection} activeProjectCount={analytics.activeProjects} demo={demo} dark={dark} actorId={actorId}
+      role={identity?.role} queuedCount={queuedCount} syncing={syncing} onRetryQueue={() => void replayQueued()} prefetch={prefetch} prefetchPath={prefetchPath}
       mobileNav={mobileNav} collapsed={sidebarCollapsed} navExpanded={isMobileViewport ? mobileNav : !sidebarCollapsed} searchOpen={searchOpen} searchQuery={searchQuery} searchHits={searchHits} notificationsOpen={notificationsOpen} quickOpen={quickOpen}
       setMobileNav={setMobileNav} onToggleNav={toggleSidebar} setDark={setDark} setActorId={setActorId} setSearchOpen={setSearchOpen} setSearchQuery={setSearchQuery}
       setNotificationsOpen={setNotificationsOpen} setQuickOpen={setQuickOpen} navigate={navigate} openModal={openModal}
             uploadFiles={async (files) => { await uploadFiles(files); }} currentTitle={selectedWork?.title} selectedWorkSubject={snapshot.subjects.find((subject) => subject.id === selectedWork?.subjectId)}>
       <Suspense fallback={<RouteFallback title={sectionTitles[activeSection]} />}>
       {activeSection === 'home' && <Dashboard
- snapshot={snapshot} analytics={analytics} onAdd={openModal} onNavigate={navigate} onSubjectOpen={openSubjectWork} />}
+  snapshot={snapshot} analytics={analytics} readOnly={viewer} onAdd={openModal} onNavigate={navigate} onSubjectOpen={openSubjectWork} />}
 
       {(activeSection === 'projects' || activeSection === 'assignments' || activeSection === 'labs') && (selectedWork
-        ? <WorkDetail item={selectedWork} snapshot={snapshot} onBack={() => navigate(`/${selectedWork.type === 'project' ? 'projects' : selectedWork.type === 'assignment' ? 'assignments' : 'labs'}`)}
+        ? <WorkDetail item={selectedWork} snapshot={snapshot} readOnly={viewer} onBack={() => navigate(`/${selectedWork.type === 'project' ? 'projects' : selectedWork.type === 'assignment' ? 'assignments' : 'labs'}`)}
           onUpdate={updateWork} onEdit={() => openModal(selectedWork.type, selectedWork)} onTask={updateTask} onChecklist={updateChecklist}
           onAddChecklist={() => openModal('checklist', selectedWork)} onAddTask={() => openModal('task')} onDelete={() => void softDelete('work', selectedWork)}
           onUpload={async (files) => { await uploadFiles(files, selectedWork.type === 'lab' ? 'laboratory' : 'report'); }} />
-        : <WorkPage section={activeSection} work={filteredWork} snapshot={snapshot} view={projectView} setView={setProjectView} filter={statusFilter} setFilter={setStatusFilter}
+        : <WorkPage section={activeSection} work={filteredWork} snapshot={snapshot} readOnly={viewer} view={projectView} setView={setProjectView} filter={statusFilter} setFilter={setStatusFilter}
           subjectFilter={subjectFilter} setSubjectFilter={setSubjectFilter} actions={{ add: openModal, update: updateWork, open: (item) => navigate(`/projects/${item.id}`), remove: (kind, item) => void softDelete(kind, item) }} />)}
 
-      {activeSection === 'subjects' && <SubjectsPage snapshot={snapshot} onAdd={() => openModal('subject')} onEdit={(subject) => openModal('subject', subject)} onDelete={(subject) => void softDelete('subject', subject)} onOpen={openSubjectWork} />}
-      {activeSection === 'team' && <TeamPage snapshot={snapshot} onAdd={() => openModal('member')} onEdit={(member) => openModal('member', member)} onDelete={(member) => void softDelete('member', member)} />}
-      {activeSection === 'vault' && <VaultPage snapshot={snapshot} actions={{ upload: async (files, category) => { await uploadFiles(files, category); }, download: downloadFile, preview: previewFile, replace: replaceFile, rename: renameFile, restore: restoreDocument, restoreVersion, remove: (doc) => void softDelete('document', doc) }} busy={busy} progress={uploadProgress} />}
-      {activeSection === 'templates' && <TemplatesPage snapshot={snapshot} onAdd={() => openModal('template')} onDownload={(doc) => void downloadFile(doc)} onPreview={(doc) => void previewFile(doc)} onUse={(template) => void useTemplate(template)} onDelete={(template) => void softDelete('template', template)} />}
-      {activeSection === 'checklists' && <ChecklistsPage snapshot={snapshot} onAdd={() => openModal('checklist')} onToggle={(checklist, items) => void updateChecklist(checklist, items)} />}
-      {activeSection === 'calendar' && <CalendarPage snapshot={snapshot} onAddTask={() => openModal('task')} />}
+      {activeSection === 'subjects' && <SubjectsPage snapshot={snapshot} readOnly={viewer} onAdd={() => openModal('subject')} onEdit={(subject) => openModal('subject', subject)} onDelete={(subject) => void softDelete('subject', subject)} onOpen={openSubjectWork} />}
+      {activeSection === 'team' && <TeamPage snapshot={snapshot} readOnly={viewer} onAdd={() => openModal('member')} onEdit={(member) => openModal('member', member)} onDelete={(member) => void softDelete('member', member)} />}
+      {activeSection === 'vault' && <VaultPage snapshot={snapshot} queuedCount={queuedCount} syncing={syncing} readOnly={viewer} actions={{ upload: async (files, category) => { await uploadFiles(files, category); }, download: downloadFile, preview: previewFile, replace: replaceFile, rename: renameFile, restore: restoreDocument, restoreVersion, remove: (doc) => void softDelete('document', doc) }} busy={busy} progress={uploadProgress} />}
+      {activeSection === 'templates' && <TemplatesPage snapshot={snapshot} readOnly={viewer} onAdd={() => openModal('template')} onDownload={(doc) => void downloadFile(doc)} onPreview={(doc) => void previewFile(doc)} onUse={(template) => void useTemplate(template)} onDelete={(template) => void softDelete('template', template)} />}
+      {activeSection === 'checklists' && <ChecklistsPage snapshot={snapshot} readOnly={viewer} onAdd={() => openModal('checklist')} onToggle={(checklist, items) => void updateChecklist(checklist, items)} />}
+      {activeSection === 'calendar' && <CalendarPage snapshot={snapshot} readOnly={viewer} onAddTask={() => openModal('task')} />}
       {activeSection === 'analytics' && <AnalyticsPage analytics={analytics} onNavigate={navigate} />}
-      {activeSection === 'activity' && <ActivityPage snapshot={snapshot} onTask={updateTask} onAddTask={() => openModal('task')} />}
-      {activeSection === 'archive' && <ArchivePage snapshot={snapshot} onRestoreSubject={(subject) => void restoreSubject(subject)} onRestoreWork={(item) => void restoreWork(item)} onRestoreDocument={(doc) => void restoreDocument(doc)} />}
-      {activeSection === 'settings' && <SettingsPage snapshot={snapshot} demo={demo} busy={busy} actions={{ exportWorkspace, importWorkspace, resetDemo, clearWorkspace, updateSettings }} />}
+      {activeSection === 'activity' && <ActivityPage snapshot={snapshot} readOnly={viewer} verified={!demo && Boolean(identity?.memberId)} onTask={updateTask} onAddTask={() => openModal('task')} />}
+      {activeSection === 'archive' && <ArchivePage snapshot={snapshot} readOnly={viewer} onRestoreSubject={(subject) => void restoreSubject(subject)} onRestoreWork={(item) => void restoreWork(item)} onRestoreDocument={(doc) => void restoreDocument(doc)} onRestoreMember={(member) => void restoreMember(member)} onRestoreTemplate={(template) => void restoreTemplate(template)} />}
+      {activeSection === 'settings' && <SettingsPage snapshot={snapshot} demo={demo} busy={busy} readOnly={viewer} actions={{ exportWorkspace, importWorkspace, resetDemo, clearWorkspace, updateSettings }} />}
       </Suspense>
     </Shell>
 
     {modal && <RecordForm kind={modal} target={modalTarget} snapshot={snapshot} busy={busy} onClose={closeModal} onSubmit={onSubmit} />}
+    {conflict && <ConflictDialog details={conflict.details} label={conflict.label} busy={busy} onRetry={() => void retryConflict()} onDiscard={() => setConflict(null)} />}
     {pendingTemplate && <TemplateUploadModal name={pendingTemplate.name} busy={busy} onPick={(file) => { void attachTemplateFile(file); }} onClose={() => setPendingTemplate(null)} />}
     {toast && <div className="toast" role="status"><Check size={15} /><span>{toast.message}</span>{toast.action && <button type="button" className="toast-action" onClick={toast.action.onClick}>{toast.action.label}</button>}</div>}
-    <p className="global-disclaimer"><ShieldAlert size={12} /> Public shared workspace · reported teammate names are not verified identities</p>
+    <p className="global-disclaimer">{demo
+      ? <><ShieldAlert size={12} /> Public shared workspace · reported teammate names are not verified identities</>
+      : <><ShieldCheck size={12} /> Invite-protected workspace · {identity ? `${identity.label} · ${identity.role}` : 'verifying invite'}</>}</p>
     {!snapshot.members.length && <span className="sr-only">No teammates have been added yet.</span>}
     {!snapshot.documents.length && <span className="sr-only">The vault is empty.</span>}
   </>;

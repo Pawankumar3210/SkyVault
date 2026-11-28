@@ -19,9 +19,10 @@ interface Props {
   onAdd: (kind: Exclude<ModalKind, null>) => void;
   onNavigate: (path: string) => void;
   onSubjectOpen: (id: string) => void;
+  readOnly?: boolean;
 }
 
-export function Dashboard({ snapshot, analytics, onAdd, onNavigate, onSubjectOpen }: Props) {
+export function Dashboard({ snapshot, analytics, onAdd, onNavigate, onSubjectOpen, readOnly = false }: Props) {
   const [clock, setClock] = useState(() => new Date());
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 1000);
@@ -45,7 +46,7 @@ export function Dashboard({ snapshot, analytics, onAdd, onNavigate, onSubjectOpe
         <Eyebrow>SEMESTER 5 · COMMAND CENTER</Eyebrow>
         <h1>Good day. <span>Welcome to Sky Vault.</span></h1>
         <p>Your Semester 5 command center. Every project, deadline, teammate and document in one field of view.</p>
-        <div className="hero-actions"><Button variant="primary" icon={Plus} onClick={() => onAdd('project')}>Start a project</Button><Button icon={CloudUpload} onClick={() => onAdd('assignment')}>Add assignment</Button></div>
+        {!readOnly && <div className="hero-actions"><Button variant="primary" icon={Plus} onClick={() => onAdd('project')}>Start a project</Button><Button icon={CloudUpload} onClick={() => onAdd('assignment')}>Add assignment</Button></div>}
       </div>
       <div className="hero-instruments">
         <OrbitGlyph />
@@ -93,7 +94,7 @@ export function Dashboard({ snapshot, analytics, onAdd, onNavigate, onSubjectOpe
           const pending = records.filter((item) => !TERMINAL_STATUSES.has(item.status)).length;
           const progress = records.length ? Math.round(records.reduce((sum, item) => sum + item.progress, 0) / records.length) : 0;
           return <button className="subject-row" key={subject.id} onClick={() => onSubjectOpen(subject.id)}><span className="subject-glyph" style={{ '--subject': subject.color } as CSSProperties}>{subject.code.slice(0, 2)}</span><span className="subject-row-copy"><b>{subject.name}</b><small>{subject.code} · {pending} active</small></span><span className="subject-row-progress"><Progress value={progress} color={subject.color} /><small>{progress}%</small></span><ArrowUpRight size={14} /></button>;
-        })}{!subjects.length && <EmptyState title="No subjects yet" text="Add subjects to organize the semester." action={<Button onClick={() => onAdd('subject')} icon={Plus}>Add subject</Button>} />}</div>
+        })}{!subjects.length && <EmptyState title="No subjects yet" text="Add subjects to organize the semester." action={!readOnly && <Button onClick={() => onAdd('subject')} icon={Plus}>Add subject</Button>} />}</div>
       </Panel>
 
       <Panel className="workload-panel">
@@ -110,7 +111,7 @@ export function Dashboard({ snapshot, analytics, onAdd, onNavigate, onSubjectOpe
         <PanelHead title="Recent activity" subtitle="Latest recorded changes" action={<TextLink onClick={() => onNavigate('/activity')}>Full history <ArrowUpRight size={13} /></TextLink>} />
         <ActivityFeed records={snapshot.activities.slice(0, 5)} />
       </Panel>
-      <Panel className="quick-panel">
+      {!readOnly && <Panel className="quick-panel">
         <PanelHead title="Quick actions" subtitle="Every action opens a working form" />
         <div className="quick-tiles">
           <button onClick={() => onAdd('project')}><span className="tile-icon"><FolderKanban size={17} /></span><b>New project</b><Plus size={13} /></button>
@@ -121,7 +122,7 @@ export function Dashboard({ snapshot, analytics, onAdd, onNavigate, onSubjectOpe
           <label><span className="tile-icon"><CloudUpload size={17} /></span><b>Upload file</b><Plus size={13} /><input type="file" multiple hidden onChange={(event) => { const files = event.target.files; if (files?.length) window.dispatchEvent(new CustomEvent('sky-upload', { detail: files })); }} /></label>
         </div>
         <p className="panel-note"><ShieldAlert size={12} /> Actor labels are reported, not verified.</p>
-      </Panel>
+      </Panel>}
     </div>
   </>;
 }

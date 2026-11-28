@@ -1,6 +1,6 @@
 import { useEffect, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
-import { Activity, Archive, ArrowUpRight, Bell, BookOpen, CalendarDays, CheckSquare, ChevronRight, Cloud, CloudUpload, Command, FileText, FolderKanban, LayoutDashboard, ListTodo, Menu, Moon, Plus, Search, Settings, ShieldCheck, Sun, Users, X, Zap, type LucideIcon } from 'lucide-react';
+import { Activity, Archive, ArrowUpRight, Bell, BookOpen, CalendarDays, CheckSquare, ChevronRight, Cloud, CloudUpload, Command, FileText, FolderKanban, LayoutDashboard, ListTodo, Menu, Moon, Plus, Search, Settings, ShieldAlert, ShieldCheck, Sun, Users, X, Zap, type LucideIcon } from 'lucide-react';
 import type { Subject, WorkspaceSnapshot } from '@shared/types';
 import { TERMINAL_STATUSES } from '@shared/constants';
 import { classifyDeadline, formatDateKey } from '@shared/dates';
@@ -40,6 +40,10 @@ export const sectionTitles: Record<Section, string> = {
 
 export interface SearchHit { id: string; title: string; subtitle: string; href: string; icon: LucideIcon }
 
+function humanRole(role: string): string {
+  return role.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
 interface ShellProps {
   children: ReactNode;
   snapshot: WorkspaceSnapshot;
@@ -69,16 +73,23 @@ interface ShellProps {
   uploadFiles: (files: File[] | FileList | null) => Promise<void>;
   currentTitle?: string;
   selectedWorkSubject?: Subject;
+  prefetch?: (section: Section) => void;
+  prefetchPath?: (href: string) => void;
+  role?: string;
+  queuedCount?: number;
+  syncing?: boolean;
+  onRetryQueue?: () => void;
 }
 
 export function Shell(props: ShellProps) {
   const { children, snapshot, section, activeProjectCount, demo, dark, actorId, mobileNav, collapsed, navExpanded, searchOpen, searchQuery, searchHits,
     notificationsOpen, quickOpen, setMobileNav, onToggleNav, setDark, setActorId, setSearchOpen, setSearchQuery, setNotificationsOpen,
-    setQuickOpen, navigate, openModal, uploadFiles, currentTitle, selectedWorkSubject } = props;
+    setQuickOpen, navigate, openModal, uploadFiles, currentTitle, selectedWorkSubject, prefetch, prefetchPath, role, queuedCount = 0, syncing = false, onRetryQueue } = props;
 
   const go = (path: string) => { navigate(path); setMobileNav(false); setSearchOpen(false); setQuickOpen(false); setNotificationsOpen(false); };
   const breadcrumb = currentTitle ?? sectionTitles[section];
   const navToggleOn = !navExpanded;
+  const readOnly = !demo && role === 'viewer';
 
   return <div className={`app-frame ${collapsed ? 'is-collapsed' : ''}`}>
     {mobileNav && <button className="nav-scrim" aria-label="Close navigation" onClick={() => setMobileNav(false)} />}
@@ -99,15 +110,16 @@ export function Shell(props: ShellProps) {
       <nav className="side-nav" aria-label="Primary">
         {navGroups.map((group) => <div className="nav-group" key={group.label}>
           <div className="nav-caption">{group.label}</div>
-          {group.items.map(({ id, label, icon: Icon }) => <Link key={id} to={`/${id === 'home' ? '' : id}`} className={`nav-link ${section === id ? 'is-active' : ''}`} onClick={() => { setMobileNav(false); setSearchOpen(false); setQuickOpen(false); setNotificationsOpen(false); }} aria-current={section === id ? 'page' : undefined} aria-label={label} title={label} data-tooltip={label}>
+          {group.items.map(({ id, label, icon: Icon }) => <Link key={id} to={`/${id === 'home' ? '' : id}`} className={`nav-link ${section === id ? 'is-active' : ''}`} onClick={() => { setMobileNav(false); setSearchOpen(false); setQuickOpen(false); setNotificationsOpen(false); }} onMouseEnter={() => prefetch?.(id)} onFocus={() => prefetch?.(id)} aria-current={section === id ? 'page' : undefined} aria-label={label} title={label} data-tooltip={label}>
             <Icon size={16} strokeWidth={1.8} /><span>{label}</span>{id === 'projects' && activeProjectCount > 0 && <em>{activeProjectCount}</em>}
           </Link>)}
         </div>)}
       </nav>
 
       <div className="sidebar-foot">
-        <Link className={`nav-link ${section === 'settings' ? 'is-active' : ''}`} to="/settings" onClick={() => { setMobileNav(false); setSearchOpen(false); setQuickOpen(false); setNotificationsOpen(false); }} aria-label="Settings" title="Settings" data-tooltip="Settings"><Settings size={16} strokeWidth={1.8} /><span>Settings</span></Link>
+        <Link className={`nav-link ${section === 'settings' ? 'is-active' : ''}`} to="/settings" onClick={() => { setMobileNav(false); setSearchOpen(false); setQuickOpen(false); setNotificationsOpen(false); }} onMouseEnter={() => prefetch?.('settings')} onFocus={() => prefetch?.('settings')} aria-label="Settings" title="Settings" data-tooltip="Settings"><Settings size={16} strokeWidth={1.8} /><span>Settings</span></Link>
         <div className="mode-tile"><span className={`mode-symbol ${demo ? 'is-demo' : ''}`}><Cloud size={16} /></span><span><b>{demo ? 'Demo mode' : 'Cloud mode'}</b><small>{demo ? 'Stored in this browser' : 'Firestore + Cloud Storage'}</small></span><i className={demo ? 'is-demo' : ''} /></div>
+        {!demo && role && <div className="role-badge" aria-label={`Verified role: ${role}`}><ShieldCheck size={13} />Verified: {humanRole(role)}</div>}
       </div>
     </aside>
 
@@ -115,29 +127,36 @@ export function Shell(props: ShellProps) {
       <header className="topbar">
         <button type="button" className={`icon-btn nav-toggle ${navToggleOn ? 'is-on' : ''}`} aria-label={navToggleOn ? 'Close navigation' : 'Open navigation'} title={navToggleOn ? 'Close navigation' : 'Open navigation'} aria-expanded={navExpanded} aria-controls="primary-sidebar" onClick={onToggleNav}><Menu size={16} strokeWidth={1.9} /></button>
         <div className="breadcrumb"><button onClick={() => go('/')}>Semester 5</button><ChevronRight size={13} /><span>{breadcrumb}</span></div>
+        {readOnly && <span className="role-badge read-only" aria-label="Read-only access">View only</span>}
         <div className="topbar-actions">
           <button className="search-trigger" onClick={() => setSearchOpen(!searchOpen)} aria-expanded={searchOpen}><Search size={15} /><span>Search workspace</span><kbd>⌘K</kbd></button>
           <label className="actor-select" title="Selected teammate is a reported label, not a verified identity"><Users size={14} /><select aria-label="Reported as" value={actorId} onChange={(event) => setActorId(event.target.value)}><option value="">Reported as…</option>{snapshot.members.filter((member) => !member.isDeleted).map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}</select></label>
           <IconButton label={dark ? 'Switch to light theme' : 'Switch to dark theme'} icon={dark ? Sun : Moon} onClick={() => setDark(!dark)} />
           <IconButton label="Deadline notices" icon={Bell} onClick={() => setNotificationsOpen(!notificationsOpen)} className={notificationsOpen ? 'is-on' : ''} />
-          <Button variant="primary" icon={Plus} onClick={() => setQuickOpen(true)}>Quick create</Button>
+          {(queuedCount > 0 || syncing) && <button type="button" className="queue-chip" onClick={onRetryQueue} disabled={syncing || !onRetryQueue} aria-label={syncing ? `Syncing ${queuedCount} queued changes` : `Retry ${queuedCount} queued changes`}>
+            <CloudUpload size={14} />{syncing ? `Syncing ${queuedCount}` : `${queuedCount} queued`}
+          </button>}
+          {!readOnly && <Button variant="primary" icon={Plus} onClick={() => setQuickOpen(true)}>Quick create</Button>}
         </div>
       </header>
 
-      {searchOpen && <SearchPalette query={searchQuery} setQuery={setSearchQuery} hits={searchHits} onPick={(hit) => go(hit.href)} onClose={() => setSearchOpen(false)} />}
+      {searchOpen && <SearchPalette query={searchQuery} setQuery={setSearchQuery} hits={searchHits} onPrefetch={prefetchPath} onPick={(hit) => go(hit.href)} onClose={() => setSearchOpen(false)} />}
       {notificationsOpen && <NoticePanel snapshot={snapshot} onClose={() => setNotificationsOpen(false)} onOpen={go} />}
-      {quickOpen && <QuickCreate onPick={(kind) => { setQuickOpen(false); if (kind === 'upload') return; openModal(kind); }} onUpload={(files) => { void uploadFiles(files); setQuickOpen(false); }} onClose={() => setQuickOpen(false)} />}
+      {quickOpen && <QuickCreate canUpload={!readOnly} onPick={(kind) => { setQuickOpen(false); if (kind === 'upload') return; openModal(kind); }} onUpload={(files) => { void uploadFiles(files); setQuickOpen(false); }} onClose={() => setQuickOpen(false)} />}
 
       <main id="main-content" className="page-content">{children}</main>
-      <footer className="app-footnote"><ShieldCheck size={13} /> Public shared workspace · reported teammate names are not verified identities · {selectedWorkSubject?.code ?? 'Semester 5'}</footer>
+      <footer className="app-footnote">{demo
+        ? <><ShieldAlert size={13} /> Public shared workspace · reported teammate names are not verified identities</>
+        : <><ShieldCheck size={13} /> Invite-protected workspace · {role ? humanRole(role) : 'verifying invite'}</>} · {selectedWorkSubject?.code ?? 'Semester 5'}</footer>
     </div>
   </div>;
 }
 
-function SearchPalette({ query, setQuery, hits, onPick, onClose }: { query: string; setQuery: (value: string) => void; hits: SearchHit[]; onPick: (hit: SearchHit) => void; onClose: () => void }) {
+function SearchPalette({ query, setQuery, hits, onPrefetch, onPick, onClose }: { query: string; setQuery: (value: string) => void; hits: SearchHit[]; onPrefetch?: (href: string) => void; onPick: (hit: SearchHit) => void; onClose: () => void }) {
   const ref = useFocusTrap<HTMLDivElement>();
   const [activeIndex, setActiveIndex] = useState(0);
   useEffect(() => setActiveIndex(0), [query]);
+  useEffect(() => { hits.forEach((hit) => onPrefetch?.(hit.href)); }, [hits, onPrefetch]);
   const activeHit = hits.length ? hits[Math.min(activeIndex, hits.length - 1)] : null;
   const activeId = activeHit ? `search-hit-${activeHit.id}` : undefined;
   const move = (offset: number) => {
@@ -164,7 +183,7 @@ function SearchPalette({ query, setQuery, hits, onPick, onClose }: { query: stri
     <div className="popover-body" id="search-results" role="listbox" aria-label="Search results">
       {!query.trim() && <div className="search-hint"><Command size={15} /><span>Type to search the shared Semester 5 workspace.</span></div>}
       {query.trim() && !hits.length && <EmptyState title="No matches" text="Nothing in this workspace matches that search." />}
-      {hits.map((hit, index) => <button type="button" className={`search-result ${activeHit?.id === hit.id ? 'is-active' : ''}`} id={`search-hit-${hit.id}`} role="option" aria-selected={activeHit?.id === hit.id} key={hit.id} onMouseEnter={() => setActiveIndex(index)} onClick={() => onPick(hit)}><span className="result-icon"><hit.icon size={15} /></span><span className="result-copy"><b>{hit.title}</b><small>{hit.subtitle}</small></span><ArrowUpRight size={14} /></button>)}
+      {hits.map((hit, index) => <button type="button" className={`search-result ${activeHit?.id === hit.id ? 'is-active' : ''}`} id={`search-hit-${hit.id}`} role="option" aria-selected={activeHit?.id === hit.id} key={hit.id} onMouseEnter={() => { setActiveIndex(index); onPrefetch?.(hit.href); }} onFocus={() => onPrefetch?.(hit.href)} onClick={() => onPick(hit)}><span className="result-icon"><hit.icon size={15} /></span><span className="result-copy"><b>{hit.title}</b><small>{hit.subtitle}</small></span><ArrowUpRight size={14} /></button>)}
     </div>
   </div>;
 }
@@ -185,7 +204,7 @@ function NoticePanel({ snapshot, onClose, onOpen }: { snapshot: WorkspaceSnapsho
   </div>;
 }
 
-function QuickCreate({ onPick, onUpload, onClose }: { onPick: (kind: Exclude<ModalKind, null> | 'upload') => void; onUpload: (files: File[] | FileList | null) => void; onClose: () => void }) {
+function QuickCreate({ canUpload = true, onPick, onUpload, onClose }: { canUpload?: boolean; onPick: (kind: Exclude<ModalKind, null> | 'upload') => void; onUpload: (files: File[] | FileList | null) => void; onClose: () => void }) {
   const ref = useFocusTrap<HTMLDivElement>();
   const options: { kind: Exclude<ModalKind, null> | 'upload'; label: string; detail: string; icon: LucideIcon }[] = [
     { kind: 'project', label: 'New project', detail: 'Group or individual work', icon: FolderKanban },
@@ -195,7 +214,7 @@ function QuickCreate({ onPick, onUpload, onClose }: { onPick: (kind: Exclude<Mod
     { kind: 'subject', label: 'New subject', detail: 'Add to Semester 5', icon: BookOpen },
     { kind: 'member', label: 'New teammate', detail: 'Add to the directory', icon: Users },
     { kind: 'template', label: 'New template', detail: 'Reusable college format', icon: FileText },
-    { kind: 'upload', label: 'Upload document', detail: 'Add to the Cloud Vault', icon: CloudUpload },
+    ...(canUpload ? [{ kind: 'upload' as const, label: 'Upload document', detail: 'Add to the Cloud Vault', icon: CloudUpload }] : []),
   ];
   return <div className="scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <div className="quick-menu" role="dialog" aria-modal="true" aria-label="Quick create" ref={ref} tabIndex={-1}>

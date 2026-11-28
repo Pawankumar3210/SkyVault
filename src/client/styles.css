@@ -963,6 +963,46 @@ kbd { transition: transform .2s var(--ease), border-color .2s var(--ease); }
   .app-frame.is-collapsed .mode-tile { justify-content: center; padding: 10px 0; }
 }
 
+[hidden] { display: none !important; }
+
+.virtual-scroll { overflow-y: auto; overscroll-behavior: contain; border-radius: 12px; }
+.virtual-scroll:focus-visible, .virtual-table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.virtual-static-item, .virtual-item { box-sizing: border-box; }
+.virtual-item { border-bottom: 1px solid rgba(255, 255, 255, .05); }
+.virtual-table { overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.virtual-table-head { position: sticky; top: 0; z-index: 2; background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.virtual-table-scroll { overflow: auto; overscroll-behavior: contain; }
+.virtual-table-grid { display: grid; align-items: center; box-sizing: border-box; }
+.virtual-row { position: absolute; top: 0; left: 0; border-bottom: 1px solid var(--line); }
+.virtual-cell { min-width: 0; padding: 12px 14px; overflow: hidden; text-overflow: ellipsis; }
+.virtual-table-head .virtual-cell { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+
+.access-gate { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: radial-gradient(circle at 50% 0%, rgba(75, 208, 255, .12), transparent 55%), var(--bg); }
+.access-gate-card { width: min(100%, 460px); padding: 32px; border: 1px solid var(--line); border-radius: 20px; background: var(--surface); box-shadow: 0 24px 70px rgba(0, 0, 0, .35); text-align: center; }
+.access-gate-icon { display: inline-grid; place-items: center; width: 52px; height: 52px; margin-bottom: 16px; border-radius: 16px; color: var(--accent); background: rgba(75, 208, 255, .1); }
+.access-gate-card h1 { margin: 8px 0; font-size: 26px; }
+.access-gate-card p { color: var(--muted); line-height: 1.55; }
+.access-gate-form { display: grid; gap: 14px; margin-top: 22px; text-align: left; }
+.access-gate-form .btn { width: 100%; justify-content: center; }
+.access-gate-error { margin: 0; padding: 10px 12px; border-radius: 10px; color: #ff9aa6; background: rgba(255, 124, 136, .1); border: 1px solid rgba(255, 124, 136, .3); }
+.access-gate-hint, .access-gate-foot { font-size: 12px !important; }
+.access-gate-foot { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 20px 0 0; }
+
+.role-badge { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 999px; border: 1px solid rgba(75, 208, 255, .28); background: rgba(75, 208, 255, .08); color: var(--accent); font-size: 11px; font-weight: 700; }
+.role-badge.read-only { border-color: rgba(255, 196, 105, .35); background: rgba(255, 196, 105, .1); color: #ffc469; }
+.queue-chip { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); font-size: 11px; font-weight: 700; }
+.queue-chip:disabled { opacity: .7; cursor: progress; }
+
+.conflict-intro { margin: 0 0 14px; color: var(--muted); line-height: 1.5; }
+.conflict-diff { overflow: hidden; border: 1px solid var(--line); border-radius: 12px; }
+.conflict-diff-head, .conflict-diff-row { display: grid; grid-template-columns: minmax(110px, .7fr) 1fr 1fr; }
+.conflict-diff-head { background: var(--surface-2); color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+.conflict-diff-head > span, .conflict-diff-row > span { padding: 9px 12px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.conflict-diff-row:last-child > span { border-bottom: 0; }
+.conflict-current { background: rgba(255, 124, 136, .06); }
+.conflict-yours { background: rgba(95, 216, 177, .06); }
+.conflict-timestamps { margin: 14px 0 0; color: var(--muted); font-size: 11px; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-delay: 0ms !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; transition-duration: .01ms !important; }
 }

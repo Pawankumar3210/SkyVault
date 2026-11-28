@@ -13,7 +13,9 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "test:a11y": "playwright test -g accessibility",
     "test:cloud": "tsx scripts/smoke-cloud.ts",
+    "test:load": "tsx scripts/load-test.ts",
     "seed:cloud": "tsx scripts/seed-cloud.ts"
   },
   "dependencies": {
@@ -31,6 +33,7 @@
     "@radix-ui/react-tabs": "^1.1.13",
     "@radix-ui/react-tooltip": "^1.2.8",
     "@tanstack/react-query": "^5.90.7",
+    "@tanstack/react-virtual": "^3.14.28",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cors": "^2.8.5",
@@ -44,15 +47,16 @@
     "mammoth": "^1.11.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "react-is": "^19.2.0",
     "react-hook-form": "^7.66.0",
+    "react-is": "^19.2.0",
     "react-router-dom": "^7.9.6",
     "recharts": "^3.4.1",
     "sonner": "^2.0.7",
     "tailwind-merge": "^3.4.0",
-    "zod": "^3.25.76"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "^1.57.0",
     "@tailwindcss/vite": "^4.1.17",
     "@testing-library/jest-dom": "^6.9.1",
@@ -72,5 +76,8 @@
     "typescript": "^5.9.3",
     "vite": "^7.2.2",
     "vitest": "^4.0.8"
+  },
+  "overrides": {
+    "uuid": "^11.1.1"
   }
 }

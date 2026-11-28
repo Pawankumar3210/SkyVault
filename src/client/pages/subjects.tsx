@@ -4,24 +4,24 @@ import { TERMINAL_STATUSES } from '@shared/constants';
 import type { Subject, WorkspaceSnapshot } from '@shared/types';
 import { Button, EmptyState, Eyebrow, IconButton, Panel, PanelHead, Progress } from '../components/ui';
 
-export function SubjectsPage({ snapshot, onAdd, onEdit, onDelete, onOpen }: { snapshot: WorkspaceSnapshot; onAdd: () => void; onEdit: (subject: Subject) => void; onDelete: (subject: Subject) => void; onOpen: (id: string) => void }) {
+export function SubjectsPage({ snapshot, onAdd, onEdit, onDelete, onOpen, readOnly = false }: { snapshot: WorkspaceSnapshot; onAdd: () => void; onEdit: (subject: Subject) => void; onDelete: (subject: Subject) => void; onOpen: (id: string) => void; readOnly?: boolean }) {
   const subjects = snapshot.subjects.filter((subject) => !subject.isDeleted && !subject.isArchived);
   return <>
-    <header className="page-heading"><div><Eyebrow>SEMESTER 5 CURRICULUM</Eyebrow><h1>Subjects</h1><p>Every course in one place, with its work, documents and deadlines.</p></div><div className="heading-actions"><Button variant="primary" icon={Plus} onClick={onAdd}>Add subject</Button></div></header>
+    <header className="page-heading"><div><Eyebrow>SEMESTER 5 CURRICULUM</Eyebrow><h1>Subjects</h1><p>Every course in one place, with its work, documents and deadlines.</p></div><div className="heading-actions">{!readOnly && <Button variant="primary" icon={Plus} onClick={onAdd}>Add subject</Button>}</div></header>
     <div className="card-grid subject-cards">{subjects.map((subject) => {
       const own = snapshot.workItems.filter((item) => item.subjectId === subject.id && !item.isDeleted);
       const active = own.filter((item) => !TERMINAL_STATUSES.has(item.status)).length;
       const progress = own.length ? Math.round(own.reduce((sum, item) => sum + item.progress, 0) / own.length) : 0;
       const documents = snapshot.documents.filter((doc) => doc.subjectId === subject.id && !doc.isDeleted && doc.status === 'ready').length;
       return <article className="subject-card" key={subject.id} style={{ '--subject': subject.color } as CSSProperties}>
-        <div className="subject-card-head"><span className="subject-badge"><BookOpen size={19} /></span><div className="subject-card-tools"><IconButton label={`Edit ${subject.name}`} icon={MoreHorizontal} className="tiny" onClick={() => onEdit(subject)} /><IconButton label={`Archive ${subject.name}`} icon={Trash2} className="tiny danger" onClick={() => onDelete(subject)} /></div></div>
+        <div className="subject-card-head"><span className="subject-badge"><BookOpen size={19} /></span><div className="subject-card-tools">{!readOnly && <><IconButton label={`Edit ${subject.name}`} icon={MoreHorizontal} className="tiny" onClick={() => onEdit(subject)} /><IconButton label={`Archive ${subject.name}`} icon={Trash2} className="tiny danger" onClick={() => onDelete(subject)} /></>}</div></div>
         <span className="mono-label">{subject.code}</span><h2>{subject.name}</h2><p>{subject.description || 'No description added yet.'}</p>
         <div className="subject-metrics"><span><b>{own.filter((item) => item.type === 'project').length}</b> projects</span><span><b>{own.filter((item) => item.type === 'assignment').length}</b> assignments</span><span><b>{active}</b> active</span><span><b>{documents}</b> files</span></div>
         <div className="subject-progress-label"><small>Progress</small><b>{progress}%</b></div><Progress value={progress} color={subject.color} />
         <button className="subject-open" onClick={() => onOpen(subject.id)}>Open workspace <ArrowUpRight size={14} /></button>
       </article>;
     })}</div>
-    {!subjects.length && <Panel><EmptyState title="Your semester starts here" text="Add the subjects you are taking this semester." action={<Button variant="primary" icon={Plus} onClick={onAdd}>Add a subject</Button>} /></Panel>}
+    {!subjects.length && <Panel><EmptyState title="Your semester starts here" text="Add the subjects you are taking this semester." action={!readOnly && <Button variant="primary" icon={Plus} onClick={onAdd}>Add a subject</Button>} /></Panel>}
     <p className="identity-note">Subjects are editable records. Removing one moves it to the archive so it can be restored.</p>
   </>;
 }

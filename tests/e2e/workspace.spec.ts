@@ -69,3 +69,34 @@ test('supports accessible keyboard search from the command palette', async ({ pa
   await input.press('Escape');
   await expect(page.getByRole('dialog', { name: 'Search workspace' })).toHaveCount(0);
 });
+
+test('restores archived teammates and templates', async ({ page }) => {
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.goto('/');
+  await page.getByRole('link', { name: /team/i }).click();
+  await page.getByRole('button', { name: 'Add teammate' }).first().click();
+  await page.getByPlaceholder('Teammate name').fill('Archive Restore Test');
+  await page.getByRole('button', { name: 'Add teammate' }).last().click();
+  await expect(page.getByRole('button', { name: 'Remove Archive Restore Test' })).toBeVisible();
+  await page.getByRole('button', { name: 'Remove Archive Restore Test' }).click();
+
+  await page.getByRole('link', { name: /template library/i }).click();
+  await page.getByRole('button', { name: 'Add template' }).first().click();
+  await page.getByPlaceholder('e.g. Project report format').fill('Restore Test Template');
+  await page.getByRole('button', { name: 'Add template' }).last().click();
+  await page.getByRole('button', { name: 'Skip for now' }).click();
+  await expect(page.getByRole('button', { name: 'Delete Restore Test Template' })).toBeVisible();
+  await page.getByRole('button', { name: 'Delete Restore Test Template' }).click();
+
+  await page.getByRole('link', { name: /archive/i }).click();
+  const teammates = page.getByRole('list', { name: 'Archived teammates' });
+  const templates = page.getByRole('list', { name: 'Archived templates' });
+  await expect(teammates.getByText('Archive Restore Test')).toBeVisible();
+  await expect(templates.getByText('Restore Test Template')).toBeVisible();
+  await teammates.getByRole('button', { name: 'Restore' }).click();
+  await templates.getByRole('button', { name: 'Restore' }).click();
+  await expect(teammates.getByText('Archive Restore Test')).toHaveCount(0);
+  await expect(templates.getByText('Restore Test Template')).toHaveCount(0);
+  await page.getByRole('link', { name: /team/i }).click();
+  await expect(page.getByRole('button', { name: 'Remove Archive Restore Test' })).toBeVisible();
+});

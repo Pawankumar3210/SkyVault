@@ -3,7 +3,7 @@ import { buildAnalytics } from '../shared/analytics';
 import { TERMINAL_STATUSES } from '../shared/constants';
 import { classifyDeadline, zonedDateKey } from '../shared/dates';
 import { applyDefined, newChecklist, newDocument, newMember, newSubject, newTask, newTemplate, newWorkItem } from '../shared/factory';
-import { buildObjectPath, extensionOf, inspectFile } from '../shared/files';
+import { buildObjectPath } from '../shared/files';
 import { progressFromTasks } from '../shared/analytics';
 import { actorFrom, buildExport, createId, makeActivity, pageItems, searchWorkspace } from '../shared/records';
 import {
@@ -26,8 +26,28 @@ import {
   type DocumentPatch,
 } from '../shared/schemas';
 import { buildSemesterSeed, defaultSettings } from '../shared/seed';
+import type { Role } from '../shared/roles';
+import type { AuditLog } from './audit';
+import { principalFromInput } from './auth';
+import {
+  archivedFilePath,
+  backupPrefix,
+  buildManifest,
+  canonicalDocumentPath,
+  canonicalJson,
+  canonicalVersionPath,
+  manifestPath,
+  objectVersionFromPath,
+  readManifest,
+  type BackupDocumentEntry,
+  type BackupFileEntry,
+  type BackupManifest,
+  type BackupVersionEntry,
+} from './backup-archive';
+import { analyzeBackupPolicy, type BackupPolicyReport } from './backup-policy';
 import type { AppConfig } from './config';
 import { ApiError } from './http';
+import { SignatureScanner, type FileScanner, type ScanInput } from './scan';
 import { PENDING_UPLOAD_PREFIX, type ObjectStorage } from './storage/memory';
 import type { DataStore } from './store/memory';
 import type {
@@ -65,16 +85,46 @@ const B = {
   backups: 'workspaceBackups',
 } as const;
 
+export interface RestoreBackupResult {
+  restored: boolean;
+  backupId: string;
+  skippedCloudFiles: number;
+  verifiedFiles: number;
+  byteCount: number;
+  restoredCount: number;
+  counts: { restored: number; skippedCloudFiles: number; verifiedFiles: number; byteCount: number };
+  dryRun?: boolean;
+  safetyBackupId?: string;
+}
+
 function splitPatch<T extends { expectedUpdatedAt?: string }>(patch: T): { patch: Omit<T, 'expectedUpdatedAt'>; expectedUpdatedAt?: string } {
   const { expectedUpdatedAt, ...rest } = patch;
   return { patch: rest, expectedUpdatedAt };
 }
 
-function assertUnchanged(current: { updatedAt: string }, expectedUpdatedAt?: string) {
+const SENSITIVE_FIELD = /(secret|token|password|credential|private|authorization|invite|signature|headerBase64)/i;
+
+function safeFields(value: unknown, depth = 0): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || depth > 2) return {};
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (SENSITIVE_FIELD.test(key) || entry === undefined) continue;
+    if (typeof entry === 'string') output[key] = entry.slice(0, 300);
+    else if (typeof entry === 'number' || typeof entry === 'boolean' || entry === null) output[key] = entry;
+    else if (Array.isArray(entry)) output[key] = entry.slice(0, 20).map((item) => typeof item === 'object' && item !== null ? safeFields(item, depth + 1) : item);
+    else output[key] = safeFields(entry, depth + 1);
+  }
+  return output;
+}
+
+function assertUnchanged(current: { updatedAt: string }, expectedUpdatedAt?: string, submitted?: unknown, path = '') {
   if (expectedUpdatedAt !== undefined && expectedUpdatedAt !== current.updatedAt) {
     throw new ApiError(409, 'CONFLICT', 'This record changed since you opened it. Reload and try again.', {
       expectedUpdatedAt,
       currentUpdatedAt: current.updatedAt,
+      current: safeFields(current),
+      submitted: safeFields(submitted),
+      path,
     });
   }
 }
@@ -97,17 +147,55 @@ function decodeHeader(value?: string): Uint8Array {
 }
 
 export class WorkspaceService {
+  private scanner: FileScanner;
+  private activeRestores = new Set<string>();
+
   constructor(
     private store: DataStore,
     private objects: ObjectStorage,
     private config: AppConfig,
-  ) {}
+    private audit?: AuditLog,
+    scanner?: FileScanner,
+  ) {
+    this.scanner = scanner ?? new SignatureScanner();
+  }
 
   private now() {
     return new Date().toISOString();
   }
 
-  private async actor(input: unknown) {
+  private async scan(input: ScanInput) {
+    const result = await this.scanner.scan(input);
+    if (!result.ok) throw new ApiError(400, 'FILE_REJECTED', result.message);
+    return result;
+  }
+
+  private async rejectPending(document: DocumentRecord, path: string | null, message: string): Promise<never> {
+    if (path) await this.objects.delete(path).catch(() => undefined);
+    const wasReplace = document.status === 'ready';
+    await this.store.save(C.documents, {
+      ...document,
+      status: wasReplace ? 'ready' : 'failed',
+      pendingPath: null,
+      pendingOriginalName: null,
+      pendingMimeType: null,
+      pendingSizeBytes: null,
+      pendingChecksumSha256: null,
+      updatedAt: this.now(),
+    }).catch(() => undefined);
+    throw new ApiError(400, 'FILE_REJECTED', message);
+  }
+
+  private async actor(input: unknown): Promise<{ actorMemberId: string | null; actorDisplayName: string; identityVerified?: boolean; actorRole?: Role }> {
+    const principal = principalFromInput(input);
+    if (principal?.memberId) {
+      return {
+        actorMemberId: principal.memberId,
+        actorDisplayName: principal.label,
+        identityVerified: true,
+        actorRole: principal.role,
+      };
+    }
     const parsed = parse(ActorSchema, input ?? {});
     const context: ActorContext = { memberId: parsed.memberId ?? null, displayName: parsed.displayName ?? '' };
     if (context.memberId) {
@@ -158,7 +246,7 @@ export class WorkspaceService {
   async updateSettings(input: unknown) {
     const { patch, expectedUpdatedAt } = splitPatch(parse(SettingsPatchSchema, input));
     const current = await this.settings();
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/settings');
     if (patch.maxFileSizeMb && patch.maxFileSizeMb > this.config.maxFileSizeMb) {
       throw new ApiError(400, 'VALIDATION_ERROR', `The server cap is ${this.config.maxFileSizeMb} MB.`);
     }
@@ -184,7 +272,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'subject_created',
       description: `Added subject ${subject.name}.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'subject',
       relatedEntityId: subject.id,
@@ -197,7 +285,7 @@ export class WorkspaceService {
   async updateSubject(id: string, input: unknown) {
     const current = await this.getSubject(id);
     const { patch, expectedUpdatedAt } = splitPatch(parse(SubjectPatchSchema, input));
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/subjects/:id');
     const next = applyDefined(current, { ...patch, code: patch.code?.toUpperCase(), updatedAt: this.now() });
     return this.store.save(C.subjects, next);
   }
@@ -261,7 +349,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: item.type === 'project' ? 'project_created' : 'project_created',
       description: `Created ${item.type} “${item.title}”.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'work_item',
       relatedEntityId: item.id,
@@ -274,7 +362,7 @@ export class WorkspaceService {
   async updateWorkItem(id: string, input: unknown, actorInput: unknown) {
     const current = await this.getWorkItem(id);
     const { patch, expectedUpdatedAt } = splitPatch(parse(WorkItemPatchSchema, input));
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/work-items/:id');
     if (patch.subjectId) await this.getSubject(patch.subjectId);
     if (patch.teamMemberIds || patch.projectLeadId) await this.assertMembers(patch.teamMemberIds ?? current.teamMemberIds, patch.projectLeadId === undefined ? current.projectLeadId : patch.projectLeadId);
     const next = applyDefined<WorkItem>(current, { ...patch, updatedAt: this.now() } as Partial<WorkItem>);
@@ -290,7 +378,7 @@ export class WorkspaceService {
     if (patch.status && patch.status !== 'completed' && patch.status !== 'submitted') next.completedAt = null;
     await this.store.save(C.workItems, next);
     const actor = await this.actor(actorInput);
-    const base = { actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName }, actorName: actor.actorDisplayName, relatedEntityType: 'work_item', relatedEntityId: id, relatedSubjectId: next.subjectId, now: this.now() };
+    const base = { actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole }, actorName: actor.actorDisplayName, relatedEntityType: 'work_item', relatedEntityId: id, relatedSubjectId: next.subjectId, now: this.now() };
     if (patch.status && patch.status !== current.status) {
       await this.log(makeActivity({
         ...base,
@@ -332,7 +420,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: data.assignedMemberId ? 'task_assigned' : 'task_created',
       description: `Added task “${task.title}”.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'task',
       relatedEntityId: task.id,
@@ -346,7 +434,7 @@ export class WorkspaceService {
     const current = await this.store.get<Task>(C.tasks, id);
     if (!current || current.isDeleted) throw new ApiError(404, 'NOT_FOUND', 'Task not found.');
     const { patch, expectedUpdatedAt } = splitPatch(parse(TaskPatchSchema, input));
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/tasks/:id');
     if (patch.assignedMemberId) await this.assertMembers([patch.assignedMemberId], null);
     const next = applyDefined(current, { ...patch, updatedAt: this.now() });
     if (patch.status === 'done') next.completedAt = current.completedAt ?? this.now();
@@ -359,7 +447,7 @@ export class WorkspaceService {
       await this.log(makeActivity({
         eventType: 'status_updated',
         description: `Updated task “${next.title}” to ${next.status.replaceAll('_', ' ')}.`,
-        actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+        actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
         actorName: actor.actorDisplayName,
         relatedEntityType: 'task',
         relatedEntityId: id,
@@ -396,7 +484,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'teammate_added',
       description: `Added teammate ${member.name}.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'member',
       relatedEntityId: member.id,
@@ -408,7 +496,7 @@ export class WorkspaceService {
   async updateMember(id: string, input: unknown) {
     const current = await this.getMember(id);
     const { patch, expectedUpdatedAt } = splitPatch(parse(MemberPatchSchema, input));
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/team-members/:id');
     return this.store.save(C.members, applyDefined(current, { ...patch, updatedAt: this.now() }));
   }
 
@@ -435,7 +523,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'teammate_removed',
       description: `Removed teammate ${member.name}.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'member',
       relatedEntityId: id,
@@ -478,15 +566,15 @@ export class WorkspaceService {
     const settings = await this.settings();
     const maxBytes = Math.min(settings.maxFileSizeMb, this.config.maxFileSizeMb) * 1024 * 1024;
     const header = decodeHeader(data.headerBase64);
-    const inspection = inspectFile(data.originalName, data.mimeType ?? '', header, data.sizeBytes, maxBytes);
-    if (!inspection.ok || !inspection.extension) throw new ApiError(400, 'FILE_REJECTED', inspection.message);
+    const scan = await this.scan({ fileName: data.originalName, mimeType: data.mimeType ?? '', bytes: header, sizeBytes: data.sizeBytes, maxBytes });
+    if (!scan.extension) throw new ApiError(400, 'FILE_REJECTED', 'The file type could not be determined.');
     if (data.subjectId) await this.getSubject(data.subjectId);
     if (data.workItemId) await this.getWorkItem(data.workItemId);
     const subject = data.subjectId ? await this.store.get<Subject>(C.subjects, data.subjectId) : null;
     const actor = await this.actor(actorInput);
     const document = newDocument({
       ...data,
-      mimeType: inspection.mimeType,
+      mimeType: scan.mimeType,
       path: 'pending',
       storageMode: this.objects.kind === 'gcs' ? 'gcs' : 'indexeddb',
       actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
@@ -502,7 +590,7 @@ export class WorkspaceService {
     document.pendingPath = objectPath;
     document.storageMode = this.objects.kind === 'gcs' ? 'gcs' : 'indexeddb';
     await this.store.save(C.documents, document);
-    const uploadUrl = await this.objects.createUploadUrl(document.storageObjectPath, inspection.mimeType, this.config.uploadExpirySeconds);
+    const uploadUrl = await this.objects.createUploadUrl(document.storageObjectPath, scan.mimeType, this.config.uploadExpirySeconds);
     const usage = await this.usageBytes();
     return {
       document,
@@ -521,19 +609,27 @@ export class WorkspaceService {
       throw new ApiError(400, 'UPLOAD_INCOMPLETE', 'The stored object was not found. Upload the file, then confirm it.');
     }
     if (stat.size !== document.pendingSizeBytes) {
-      await this.objects.delete(path);
-      await this.store.save(C.documents, { ...document, status: 'failed', updatedAt: this.now() });
-      throw new ApiError(400, 'FILE_REJECTED', 'Uploaded size did not match the declared size.');
+      await this.rejectPending(document, path, 'Uploaded size did not match the declared size.');
     }
-    const head = await this.objects.readHead(path, 16);
-    const extension = extensionOf(document.pendingOriginalName || document.originalName);
-    const inspection = inspectFile(document.pendingOriginalName || document.originalName, document.pendingMimeType || stat.contentType, head ?? new Uint8Array(), stat.size, this.config.maxFileSizeMb * 1024 * 1024);
-    if (!inspection.ok) {
-      await this.objects.delete(path);
-      await this.store.save(C.documents, { ...document, status: 'failed', updatedAt: this.now() });
-      throw new ApiError(400, 'FILE_REJECTED', inspection.message);
+    const bytes = await this.objects.read(path);
+    if (!bytes) return this.rejectPending(document, path, 'The stored object could not be read.');
+    const settings = await this.settings();
+    const maxBytes = Math.min(settings.maxFileSizeMb, this.config.maxFileSizeMb) * 1024 * 1024;
+    const fileName = document.pendingOriginalName || document.originalName;
+    let scan;
+    try {
+      scan = await this.scan({
+        fileName,
+        mimeType: document.pendingMimeType || stat.contentType,
+        bytes,
+        sizeBytes: stat.size,
+        maxBytes,
+        expectedChecksumSha256: document.pendingChecksumSha256 ?? null,
+      });
+    } catch (error) {
+      const message = error instanceof ApiError ? error.message : 'The uploaded file failed validation.';
+      return this.rejectPending(document, path, message);
     }
-    void extension;
     const wasReplace = document.status === 'ready' && document.pendingPath && document.pendingPath !== document.storageObjectPath;
     let versions = await this.versionsFor(id);
     if (wasReplace) {
@@ -545,6 +641,11 @@ export class WorkspaceService {
         sizeBytes: document.sizeBytes,
         mimeType: document.mimeType,
         originalName: document.originalName,
+        checksumSha256: document.checksumSha256 ?? null,
+        category: document.category,
+        subjectId: document.subjectId,
+        workItemId: document.workItemId,
+        objectVersion: objectVersionFromPath(document.storageObjectPath, id, document.version),
         uploadedByLabel: document.uploadedByLabel,
         createdAt: this.now(),
       };
@@ -556,10 +657,12 @@ export class WorkspaceService {
       ...document,
       status: 'ready',
       storageObjectPath: path,
-      originalName: document.pendingOriginalName || document.originalName,
-      mimeType: inspection.mimeType,
+      originalName: fileName,
+      mimeType: scan.mimeType,
       sizeBytes: stat.size,
       version: wasReplace ? document.version + 1 : document.version,
+      checksumSha256: scan.checksumSha256,
+      pendingChecksumSha256: null,
       uploadedByLabel: actor.actorDisplayName,
       uploadedByMemberId: actor.actorMemberId,
       pendingPath: null,
@@ -576,7 +679,7 @@ export class WorkspaceService {
         const savedVersion = versions.find((version) => version.storageObjectPath === document.storageObjectPath);
         if (savedVersion) await this.store.remove(C.versions, savedVersion.id);
         try {
-          await this.store.save(C.documents, { ...document, pendingPath: null, pendingOriginalName: null, pendingMimeType: null, pendingSizeBytes: null, updatedAt: this.now() });
+          await this.store.save(C.documents, { ...document, pendingPath: null, pendingOriginalName: null, pendingMimeType: null, pendingSizeBytes: null, pendingChecksumSha256: null, updatedAt: this.now() });
         } catch { /* Preserve the original storage object even if Firestore is still unavailable. */ }
       } else {
         try { await this.store.remove(C.documents, id); } catch { /* The upload object is already cleaned up. */ }
@@ -587,7 +690,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: wasReplace ? 'document_replaced' : 'document_uploaded',
       description: `${wasReplace ? 'Replaced' : 'Uploaded'} “${ready.displayName}”.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'document',
       relatedEntityId: id,
@@ -601,9 +704,10 @@ export class WorkspaceService {
     const current = await this.readyDocument(id);
     const replacement = parse(DocumentMetaSchema, input);
     const data = parse(DocumentMetaSchema, { ...replacement, displayName: current.displayName, category: current.category, subjectId: current.subjectId, workItemId: current.workItemId });
+    const settings = await this.settings();
+    const maxBytes = Math.min(settings.maxFileSizeMb, this.config.maxFileSizeMb) * 1024 * 1024;
     const header = decodeHeader(data.headerBase64);
-    const inspection = inspectFile(data.originalName, data.mimeType ?? '', header, data.sizeBytes, this.config.maxFileSizeMb * 1024 * 1024);
-    if (!inspection.ok) throw new ApiError(400, 'FILE_REJECTED', inspection.message);
+    const scan = await this.scan({ fileName: data.originalName, mimeType: data.mimeType ?? '', bytes: header, sizeBytes: data.sizeBytes, maxBytes });
     const subject = current.subjectId ? await this.store.get<Subject>(C.subjects, current.subjectId) : null;
     const path = PENDING_UPLOAD_PREFIX + buildObjectPath({
       subjectCode: subject?.code,
@@ -612,16 +716,17 @@ export class WorkspaceService {
       documentId: current.id,
       fileName: `${current.id}-v${current.version + 1}-${data.originalName}`,
     });
-    const pending = {
+    const pending: DocumentRecord = {
       ...current,
       pendingPath: path,
       pendingOriginalName: data.originalName,
-      pendingMimeType: inspection.mimeType,
+      pendingMimeType: scan.mimeType,
       pendingSizeBytes: data.sizeBytes,
+      pendingChecksumSha256: data.checksumSha256 ?? null,
       updatedAt: this.now(),
     };
     await this.store.save(C.documents, pending);
-    const uploadUrl = await this.objects.createUploadUrl(path, inspection.mimeType, this.config.uploadExpirySeconds);
+    const uploadUrl = await this.objects.createUploadUrl(path, scan.mimeType, this.config.uploadExpirySeconds);
     return { document: pending, uploadUrl };
   }
 
@@ -644,7 +749,7 @@ export class WorkspaceService {
   async updateDocument(id: string, input: DocumentPatch) {
     const document = await this.readyDocument(id);
     const { patch, expectedUpdatedAt } = splitPatch(parse(DocumentPatchSchema, input));
-    assertUnchanged(document, expectedUpdatedAt);
+    assertUnchanged(document, expectedUpdatedAt, patch, '/api/documents/:id');
     if (patch.displayName !== undefined && !patch.displayName.trim()) throw new ApiError(400, 'VALIDATION_ERROR', 'A document needs a name.');
     const next = {
       ...document,
@@ -677,7 +782,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'document_deleted',
       description: `Moved “${document.displayName}” to trash.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'document',
       relatedEntityId: id,
@@ -710,6 +815,10 @@ export class WorkspaceService {
       sizeBytes: document.sizeBytes,
       mimeType: document.mimeType,
       originalName: document.originalName,
+      checksumSha256: document.checksumSha256 ?? null,
+      category: document.category,
+      workItemId: document.workItemId,
+      objectVersion: objectVersionFromPath(document.storageObjectPath, id, document.version),
       uploadedByLabel: document.uploadedByLabel,
       createdAt: this.now(),
     };
@@ -723,6 +832,7 @@ export class WorkspaceService {
       mimeType: version.mimeType,
       originalName: version.originalName,
       version: document.version + 1,
+      checksumSha256: version.checksumSha256 ?? null,
       uploadedByLabel: actor.actorDisplayName,
       updatedAt: this.now(),
     };
@@ -730,7 +840,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'document_replaced',
       description: `Restored an earlier version of “${document.displayName}”.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'document',
       relatedEntityId: id,
@@ -753,7 +863,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'template_added',
       description: `Added template “${template.name}”.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'template',
       relatedEntityId: template.id,
@@ -767,7 +877,7 @@ export class WorkspaceService {
     const current = await this.store.get<TemplateRecord>(C.templates, id);
     if (!current || current.isDeleted) throw new ApiError(404, 'NOT_FOUND', 'Template not found.');
     const { patch, expectedUpdatedAt } = splitPatch(parse(TemplatePatchSchema, input));
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/templates/:id');
     const next = applyDefined<TemplateRecord>(current, { ...patch, updatedAt: this.now() } as Partial<TemplateRecord>);
     if (patch.checklistItems) {
       next.checklistItems = patch.checklistItems.map((item) => ({
@@ -805,7 +915,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'checklist_updated',
       description: `Added checklist “${checklist.title}”.`,
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'checklist',
       relatedEntityId: checklist.id,
@@ -818,7 +928,7 @@ export class WorkspaceService {
     const current = await this.store.get<Checklist>(C.checklists, id);
     if (!current || current.isDeleted) throw new ApiError(404, 'NOT_FOUND', 'Checklist not found.');
     const { patch, expectedUpdatedAt } = splitPatch(parse(ChecklistPatchSchema, input));
-    assertUnchanged(current, expectedUpdatedAt);
+    assertUnchanged(current, expectedUpdatedAt, patch, '/api/checklists/:id');
     const next = applyDefined<Checklist>(current, { ...patch, updatedAt: this.now() } as Partial<Checklist>);
     if (patch.items) {
       next.items = patch.items.map((item) => ({ id: item.id ?? createId('item'), label: item.label, done: item.done ?? false, group: item.group ?? '' }));
@@ -871,42 +981,239 @@ export class WorkspaceService {
     return buildExport(await this.snapshot(), this.now());
   }
 
-  async createBackup(reason = 'manual') {
+  private async archiveBytes(snapshot: WorkspaceSnapshot, id: string, createdAt: string, expiresAt: string, reason: string) {
+    const settings = await this.settings();
+    const maxBytes = Math.min(settings.maxFileSizeMb, this.config.maxFileSizeMb) * 1024 * 1024;
+    const codeById = new Map((snapshot.subjects ?? []).map((subject) => [subject.id, subject.code]));
+    const files: BackupFileEntry[] = [];
+    const documents: BackupDocumentEntry[] = [];
+    const versions: BackupVersionEntry[] = [];
+    const bytesBySha = new Map<string, Uint8Array>();
+
+    const register = async (fileName: string, mimeType: string, path: string, expectedChecksumSha256: string | null | undefined) => {
+      const bytes = await this.objects.read(path);
+      if (!bytes) throw new ApiError(400, 'BACKUP_PREFLIGHT_FAILED', `Backup preflight could not read ${fileName}.`);
+      let result;
+      try {
+        result = await this.scan({
+          fileName,
+          mimeType,
+          bytes,
+          sizeBytes: bytes.byteLength,
+          maxBytes,
+          expectedChecksumSha256: expectedChecksumSha256 ?? null,
+        });
+      } catch (error) {
+        const message = error instanceof ApiError ? error.message : 'The file failed signature validation.';
+        throw new ApiError(400, 'BACKUP_PREFLIGHT_FAILED', `Backup preflight rejected ${fileName}: ${message}`);
+      }
+      const sha256 = result.checksumSha256;
+      if (!bytesBySha.has(sha256)) {
+        bytesBySha.set(sha256, bytes);
+        files.push({ sha256, sizeBytes: bytes.byteLength, mimeType: result.mimeType, originalName: fileName });
+      }
+      return { sha256, sizeBytes: bytes.byteLength };
+    };
+
+    for (const document of snapshot.documents ?? []) {
+      if (document.status !== 'ready') continue;
+      const archive = await register(document.originalName, document.mimeType, document.storageObjectPath, document.checksumSha256);
+      documents.push({
+        record: {
+          ...document,
+          storageObjectPath: canonicalDocumentPath(document, codeById.get(document.subjectId ?? '') ?? null),
+          sizeBytes: archive.sizeBytes,
+          checksumSha256: archive.sha256,
+          pendingChecksumSha256: null,
+        },
+        sha256: archive.sha256,
+        objectVersion: document.version,
+      });
+    }
+    for (const version of snapshot.versions ?? []) {
+      const archive = await register(version.originalName, version.mimeType, version.storageObjectPath, version.checksumSha256);
+      versions.push({
+        record: {
+          ...version,
+          storageObjectPath: canonicalVersionPath(version, codeById.get(version.subjectId ?? '') ?? null),
+          sizeBytes: archive.sizeBytes,
+          checksumSha256: archive.sha256,
+        },
+        sha256: archive.sha256,
+        objectVersion: objectVersionFromPath(version.storageObjectPath, version.documentId, version.version + 1),
+      });
+    }
+    const manifest = buildManifest({ backupId: id, reason, createdAt, expiresAt, files, documents, versions, snapshot });
+    return { manifest, bytesBySha };
+  }
+
+  async createBackup(reason = 'manual', options: { includeBytes?: boolean } = {}) {
+    const id = createId('bak');
+    const normalizedReason = String(reason).slice(0, 80);
     const createdAt = this.now();
     const expiresAt = new Date(Date.parse(createdAt) + this.config.backupRetentionDays * 86_400_000).toISOString();
-    const backup: WorkspaceBackup = {
-      id: createId('bak'),
-      reason: String(reason).slice(0, 80),
-      createdAt,
-      expiresAt,
-      snapshot: await this.snapshot(),
-    };
-    await this.store.save(B.backups, backup);
-    return { id: backup.id, reason: backup.reason, createdAt, expiresAt };
+    const includeBytes = options.includeBytes ?? this.config.backupIncludeBytes;
+    const snapshot = await this.snapshot();
+
+    if (!includeBytes) {
+      const backup: WorkspaceBackup = { id, reason: normalizedReason, createdAt, expiresAt, includeBytes: false, snapshot };
+      await this.store.save(B.backups, backup);
+      return { id, reason: normalizedReason, createdAt, expiresAt, includeBytes: false, fileCount: 0, byteCount: 0 };
+    }
+
+    try {
+      const { manifest, bytesBySha } = await this.archiveBytes(snapshot, id, createdAt, expiresAt, normalizedReason);
+      for (const file of manifest.files) {
+        const bytes = bytesBySha.get(file.sha256);
+        if (!bytes) throw new ApiError(400, 'BACKUP_PREFLIGHT_FAILED', `Archive bytes missing for ${file.originalName}.`);
+        await this.objects.save(archivedFilePath(id, file.sha256), bytes, file.mimeType);
+      }
+      await this.objects.save(manifestPath(id), Buffer.from(canonicalJson(manifest), 'utf8'), 'application/json');
+      const byteCount = manifest.files.reduce((sum, file) => sum + file.sizeBytes, 0);
+      const backup: WorkspaceBackup = {
+        id,
+        reason: normalizedReason,
+        createdAt,
+        expiresAt,
+        includeBytes: true,
+        archivePrefix: backupPrefix(id),
+        manifestPath: manifestPath(id),
+        checksumSha256: manifest.checksumSha256 ?? null,
+        fileCount: manifest.files.length,
+        byteCount,
+      };
+      await this.store.save(B.backups, backup);
+      return {
+        id,
+        reason: normalizedReason,
+        createdAt,
+        expiresAt,
+        includeBytes: true,
+        archivePrefix: backup.archivePrefix,
+        manifestPath: backup.manifestPath,
+        checksumSha256: backup.checksumSha256,
+        fileCount: manifest.files.length,
+        byteCount,
+      };
+    } catch (error) {
+      await this.objects.deletePrefix(backupPrefix(id), { versions: true }).catch(() => undefined);
+      await this.store.remove(B.backups, id).catch(() => undefined);
+      throw error;
+    }
   }
 
   async listBackups() {
     const backups = await this.store.list<WorkspaceBackup>(B.backups);
     return backups
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((backup) => ({ id: backup.id, reason: backup.reason, createdAt: backup.createdAt, expiresAt: backup.expiresAt }));
+      .map((backup) => ({
+        id: backup.id,
+        reason: backup.reason,
+        createdAt: backup.createdAt,
+        expiresAt: backup.expiresAt,
+        includeBytes: backup.includeBytes ?? false,
+        fileCount: backup.fileCount ?? 0,
+        byteCount: backup.byteCount ?? 0,
+      }));
   }
 
-  async restoreBackup(id: string) {
-    const backup = await this.store.get<WorkspaceBackup>(B.backups, id);
-    if (!backup) throw new ApiError(404, 'NOT_FOUND', 'Backup not found.');
-    if (Date.parse(backup.expiresAt) <= Date.now()) throw new ApiError(410, 'BACKUP_EXPIRED', 'This backup has expired.');
-    await this.createBackup('before_restore');
-    const skippedCloudFiles = await this.applySnapshot(backup.snapshot);
-    return { restored: true, backupId: id, skippedCloudFiles };
+  async backupPolicy(): Promise<BackupPolicyReport> {
+    try {
+      const found = await this.objects.bucketExists();
+      const metadata = found ? await this.objects.describeBucket() : null;
+      return analyzeBackupPolicy(this.config, found, metadata, this.now());
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const report = analyzeBackupPolicy(this.config, false, null, this.now());
+      report.findings.unshift({ code: 'BUCKET_METADATA_UNAVAILABLE', level: 'error', message: `Bucket metadata could not be read: ${detail}` });
+      report.ok = false;
+      return report;
+    }
+  }
+
+  async restoreBackup(id: string, options: { dryRun?: boolean } = {}): Promise<RestoreBackupResult> {
+    this.activeRestores.add(id);
+    try {
+      const backup = await this.store.get<WorkspaceBackup>(B.backups, id);
+      if (!backup) throw new ApiError(404, 'NOT_FOUND', 'Backup not found.');
+      if (Date.parse(backup.expiresAt) <= Date.now()) throw new ApiError(410, 'BACKUP_EXPIRED', 'This backup has expired.');
+
+      if (!backup.manifestPath) {
+        if (!backup.snapshot) throw new ApiError(400, 'BACKUP_INVALID', 'The backup has neither a snapshot nor an archive manifest.');
+        if (options.dryRun) {
+          return { restored: false, backupId: id, skippedCloudFiles: 0, verifiedFiles: 0, byteCount: 0, restoredCount: 0, counts: { restored: 0, skippedCloudFiles: 0, verifiedFiles: 0, byteCount: 0 }, dryRun: true };
+        }
+        await this.createBackup('before_restore');
+        const skippedCloudFiles = await this.applySnapshot(backup.snapshot);
+        return { restored: true, backupId: id, skippedCloudFiles, verifiedFiles: 0, byteCount: 0, restoredCount: 0, counts: { restored: 0, skippedCloudFiles, verifiedFiles: 0, byteCount: 0 } };
+      }
+
+      const manifestBytes = await this.objects.read(backup.manifestPath);
+      if (!manifestBytes) throw new ApiError(404, 'NOT_FOUND', 'Backup archive manifest not found.');
+      let manifest: BackupManifest;
+      try {
+        manifest = readManifest(manifestBytes);
+      } catch (error) {
+        throw new ApiError(400, 'BACKUP_INVALID', error instanceof Error ? error.message : 'The backup manifest could not be verified.');
+      }
+      if (manifest.backupId !== id || (backup.checksumSha256 && backup.checksumSha256 !== manifest.checksumSha256)) {
+        throw new ApiError(400, 'BACKUP_INVALID', 'The backup manifest does not match its metadata pointer.');
+      }
+      const bytesBySha = new Map<string, Uint8Array>();
+      for (const file of manifest.files) {
+        if (!/^[a-f0-9]{64}$/.test(file.sha256)) throw new ApiError(400, 'BACKUP_INVALID', 'The manifest contains an invalid file checksum.');
+        const bytes = await this.objects.read(archivedFilePath(id, file.sha256));
+        if (!bytes) throw new ApiError(400, 'BACKUP_INVALID', `Archive bytes missing for ${file.originalName}.`);
+        try {
+          await this.scan({
+            fileName: file.originalName,
+            mimeType: file.mimeType,
+            bytes,
+            sizeBytes: file.sizeBytes,
+            maxBytes: this.config.maxFileSizeMb * 1024 * 1024,
+            expectedChecksumSha256: file.sha256,
+          });
+        } catch (error) {
+          const message = error instanceof ApiError ? error.message : 'The file failed validation.';
+          throw new ApiError(400, 'BACKUP_INVALID', `Archive verification failed for ${file.originalName}: ${message}`);
+        }
+        bytesBySha.set(file.sha256, bytes);
+      }
+      const byteCount = manifest.files.reduce((sum, file) => sum + file.sizeBytes, 0);
+      const restoredCount = manifest.documents.length + manifest.versions.length;
+      if (options.dryRun) {
+        return { restored: false, backupId: id, skippedCloudFiles: 0, verifiedFiles: manifest.files.length, byteCount, restoredCount, counts: { restored: restoredCount, skippedCloudFiles: 0, verifiedFiles: manifest.files.length, byteCount }, dryRun: true };
+      }
+      const safety = await this.createBackup('before_restore');
+      const applied = await this.applyArchive(manifest, bytesBySha);
+      return {
+        restored: true,
+        backupId: id,
+        skippedCloudFiles: 0,
+        verifiedFiles: manifest.files.length,
+        byteCount,
+        restoredCount: applied,
+        counts: { restored: applied, skippedCloudFiles: 0, verifiedFiles: manifest.files.length, byteCount },
+        safetyBackupId: safety.id,
+      };
+    } finally {
+      this.activeRestores.delete(id);
+    }
   }
 
   async cleanupBackups() {
     const now = Date.now();
     const backups = await this.store.list<WorkspaceBackup>(B.backups);
-    const expired = backups.filter((backup) => Date.parse(backup.expiresAt) <= now);
-    for (const backup of expired) await this.store.remove(B.backups, backup.id);
-    return { removed: expired.length };
+    const expired = backups.filter((backup) => Date.parse(backup.expiresAt) <= now && !this.activeRestores.has(backup.id));
+    let deletedPrefixes = 0;
+    for (const backup of expired) {
+      if (backup.archivePrefix) {
+        await this.objects.deletePrefix(backup.archivePrefix, { versions: true });
+        deletedPrefixes += 1;
+      }
+      await this.store.remove(B.backups, backup.id);
+    }
+    return { removed: expired.length, deletedPrefixes };
   }
 
   async cleanupPendingUploads() {
@@ -930,6 +1237,7 @@ export class WorkspaceService {
         pendingOriginalName: null,
         pendingMimeType: null,
         pendingSizeBytes: null,
+        pendingChecksumSha256: null,
         updatedAt: now,
       });
       for (const path of [document.pendingPath, document.storageObjectPath]) {
@@ -953,7 +1261,8 @@ export class WorkspaceService {
   async maintenanceCleanup() {
     const backups = await this.cleanupBackups();
     const uploads = await this.cleanupPendingUploads();
-    return { backups, uploads };
+    const audit = await this.audit?.cleanup();
+    return { backups, uploads, ...(audit ? { audit } : {}) };
   }
 
   async importWorkspace(body: { confirm?: string; snapshot?: WorkspaceSnapshot }) {
@@ -970,7 +1279,7 @@ export class WorkspaceService {
       }
       for (const version of currentVersions) await this.objects.delete(version.storageObjectPath);
     }
-    const skippedCloudFiles = await this.applySnapshot(snapshot);
+    const skippedCloudFiles = await this.applySnapshot(snapshot, { canonicalizePaths: true });
     return { imported: true, skippedCloudFiles };
   }
 
@@ -998,7 +1307,7 @@ export class WorkspaceService {
     await this.log(makeActivity({
       eventType: 'workspace_imported',
       description: 'Loaded the Semester 5 demonstration workspace.',
-      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
+      actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName, identityVerified: actor.identityVerified, actorRole: actor.actorRole },
       actorName: actor.actorDisplayName,
       relatedEntityType: 'workspace',
       relatedEntityId: 'workspace',
@@ -1043,21 +1352,105 @@ export class WorkspaceService {
     }
   }
 
-  private async applySnapshot(snapshot: WorkspaceSnapshot) {
+  private async applySnapshot(snapshot: WorkspaceSnapshot, options: { canonicalizePaths?: boolean } = {}) {
     await this.clearCollections();
     for (const subject of snapshot.subjects) await this.store.save(C.subjects, subject);
     for (const item of snapshot.workItems) await this.store.save(C.workItems, item);
     for (const task of snapshot.tasks ?? []) await this.store.save(C.tasks, task);
     for (const member of snapshot.members ?? []) await this.store.save(C.members, member);
     if (this.objects.kind !== 'gcs') {
-      for (const document of snapshot.documents ?? []) await this.store.save(C.documents, document);
-      for (const version of snapshot.versions ?? []) await this.store.save(C.versions, version);
+      const codeById = options.canonicalizePaths ? new Map(snapshot.subjects.map((subject) => [subject.id, subject.code])) : null;
+      for (const document of snapshot.documents ?? []) {
+        await this.store.save(C.documents, codeById ? {
+          ...document,
+          storageObjectPath: canonicalDocumentPath(document, codeById.get(document.subjectId ?? '') ?? null),
+        } : document);
+      }
+      for (const version of snapshot.versions ?? []) {
+        await this.store.save(C.versions, codeById ? {
+          ...version,
+          storageObjectPath: canonicalVersionPath(version, codeById.get(version.subjectId ?? '') ?? null),
+        } : version);
+      }
     }
     for (const template of snapshot.templates ?? []) await this.store.save(C.templates, template);
     for (const checklist of snapshot.checklists ?? []) await this.store.save(C.checklists, checklist);
     for (const activity of snapshot.activities ?? []) await this.store.save(C.activities, activity);
     await this.store.save(C.settings, { ...defaultSettings(this.now()), ...snapshot.settings, id: 'workspace' });
     return this.objects.kind === 'gcs' && snapshot.documents ? snapshot.documents.length : 0;
+  }
+
+  private async applyArchive(manifest: BackupManifest, bytesBySha: Map<string, Uint8Array>) {
+    const snapshot = manifest.snapshot;
+    await this.clearCollections();
+    for (const subject of snapshot.subjects) await this.store.save(C.subjects, subject);
+    for (const item of snapshot.workItems) await this.store.save(C.workItems, item);
+    for (const task of snapshot.tasks ?? []) await this.store.save(C.tasks, task);
+    for (const member of snapshot.members ?? []) await this.store.save(C.members, member);
+
+    const subjects = await this.store.list<Subject>(C.subjects);
+    const codeById = new Map(subjects.map((subject) => [subject.id, subject.code]));
+    const writes: { path: string; sha256: string; mimeType: string; fileName: string }[] = [];
+    const documentRecords: DocumentRecord[] = [];
+    const versionRecords: DocumentVersion[] = [];
+
+    for (const entry of manifest.documents) {
+      const path = canonicalDocumentPath(entry.record, codeById.get(entry.record.subjectId ?? '') ?? null);
+      const bytes = bytesBySha.get(entry.sha256);
+      if (!bytes) throw new ApiError(400, 'BACKUP_INVALID', `Restore bytes missing for ${entry.record.originalName}.`);
+      writes.push({ path, sha256: entry.sha256, mimeType: entry.record.mimeType, fileName: entry.record.originalName });
+      documentRecords.push({
+        ...entry.record,
+        storageObjectPath: path,
+        sizeBytes: bytes.byteLength,
+        checksumSha256: entry.sha256,
+        pendingChecksumSha256: null,
+      });
+    }
+    for (const entry of manifest.versions) {
+      const path = canonicalVersionPath(entry.record, codeById.get(entry.record.subjectId ?? '') ?? null);
+      const bytes = bytesBySha.get(entry.sha256);
+      if (!bytes) throw new ApiError(400, 'BACKUP_INVALID', `Restore bytes missing for ${entry.record.originalName}.`);
+      writes.push({ path, sha256: entry.sha256, mimeType: entry.record.mimeType, fileName: entry.record.originalName });
+      versionRecords.push({
+        ...entry.record,
+        storageObjectPath: path,
+        sizeBytes: bytes.byteLength,
+        checksumSha256: entry.sha256,
+        objectVersion: entry.objectVersion,
+      });
+    }
+
+    for (const write of writes) {
+      const bytes = bytesBySha.get(write.sha256);
+      if (!bytes) throw new ApiError(400, 'BACKUP_INVALID', `Restore bytes missing for ${write.path}.`);
+      await this.objects.save(write.path, bytes, write.mimeType);
+    }
+    for (const write of writes) {
+      const stored = await this.objects.read(write.path);
+      if (!stored) throw new ApiError(400, 'BACKUP_INVALID', `Restored object was not found at ${write.path}.`);
+      try {
+        await this.scan({
+          fileName: write.fileName,
+          mimeType: write.mimeType,
+          bytes: stored,
+          sizeBytes: stored.byteLength,
+          maxBytes: this.config.maxFileSizeMb * 1024 * 1024,
+          expectedChecksumSha256: write.sha256,
+        });
+      } catch (error) {
+        const message = error instanceof ApiError ? error.message : 'The restored file failed validation.';
+        throw new ApiError(400, 'BACKUP_INVALID', `Restored verification failed for ${write.path}: ${message}`);
+      }
+    }
+
+    for (const record of documentRecords) await this.store.save(C.documents, record);
+    for (const record of versionRecords) await this.store.save(C.versions, record);
+    for (const template of snapshot.templates ?? []) await this.store.save(C.templates, template);
+    for (const checklist of snapshot.checklists ?? []) await this.store.save(C.checklists, checklist);
+    for (const activity of snapshot.activities ?? []) await this.store.save(C.activities, activity);
+    await this.store.save(C.settings, { ...defaultSettings(this.now()), ...snapshot.settings, id: 'workspace' });
+    return writes.length;
   }
 
   private async readyDocument(id: string) {

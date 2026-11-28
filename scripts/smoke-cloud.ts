@@ -1,8 +1,11 @@
+import { backupPrefix, canonicalDocumentPath } from '../src/server/backup-archive';
+import { sha256Hex } from '../src/server/checksum';
 import { loadConfig } from '../src/server/config';
 import { WorkspaceService } from '../src/server/service';
 import { GcsObjectStorage } from '../src/server/storage/gcs';
 import { PENDING_UPLOAD_PREFIX } from '../src/server/storage/memory';
 import { FirestoreStore } from '../src/server/store/firestore';
+import { newDocument } from '../src/shared/factory';
 import { createId } from '../src/shared/records';
 
 interface CheckResult {
@@ -46,6 +49,13 @@ async function main() {
     if (!(await objects.bucketExists())) throw new Error(`Bucket ${config.bucket} is missing or inaccessible.`);
     return config.bucket;
   });
+  await check('Bucket policy findings', async () => {
+    const policy = await service.backupPolicy();
+    const errors = policy.findings.filter((finding) => finding.level === 'error');
+    if (errors.length) throw new Error(errors.map((finding) => `${finding.code}: ${finding.message}`).join('; '));
+    const warnings = policy.findings.filter((finding) => finding.level === 'warning').length;
+    return `${policy.findings.length} finding(s), ${warnings} warning(s), no errors`;
+  });
   await check('Firestore round-trip', async () => {
     const id = createId('smoke');
     const row = { id, note: 'smoke-check', createdAt: new Date().toISOString() };
@@ -66,6 +76,51 @@ async function main() {
   await check('Signed download URL', async () => {
     assertSignedUrl(await objects.createDownloadUrl(probePath, 'smoke.txt', 'attachment', config.downloadExpirySeconds));
     return 'v4 download URL generated';
+  });
+  await check('Byte-inclusive backup dry-run round-trip', async () => {
+    const bytes = new TextEncoder().encode(`Sky Vault smoke backup ${createId('bytes')}\n`);
+    const checksumSha256 = sha256Hex(bytes);
+    const now = new Date().toISOString();
+    const pending = newDocument({
+      displayName: 'smoke-backup.txt',
+      originalName: 'smoke-backup.txt',
+      category: 'other',
+      mimeType: 'text/plain',
+      sizeBytes: bytes.byteLength,
+      checksumSha256,
+      path: 'pending',
+      storageMode: 'gcs',
+      actor: { memberId: null, displayName: 'Cloud smoke' },
+    }, now);
+    const document = {
+      ...pending,
+      storageObjectPath: canonicalDocumentPath(pending),
+      status: 'ready' as const,
+      checksumSha256,
+      pendingChecksumSha256: null,
+      pendingPath: null,
+      pendingOriginalName: null,
+      pendingMimeType: null,
+      pendingSizeBytes: null,
+    };
+    await objects.save(document.storageObjectPath, bytes, 'text/plain');
+    await store.save('documents', document);
+    try {
+      const backup = await service.createBackup('smoke-dry-run', { includeBytes: true });
+      try {
+        const result = await service.restoreBackup(backup.id, { dryRun: true });
+        if (!result.dryRun || result.verifiedFiles < 1 || result.byteCount !== bytes.byteLength) {
+          throw new Error(`Unexpected dry-run result: ${JSON.stringify(result)}`);
+        }
+        return `verified ${result.verifiedFiles} file(s), ${result.byteCount} byte(s)`;
+      } finally {
+        await store.remove('workspaceBackups', backup.id);
+        await objects.deletePrefix(backupPrefix(backup.id), { versions: true });
+      }
+    } finally {
+      await store.remove('documents', document.id);
+      await objects.delete(document.storageObjectPath);
+    }
   });
   await check('Maintenance cleanup', async () => {
     const result = await service.maintenanceCleanup();

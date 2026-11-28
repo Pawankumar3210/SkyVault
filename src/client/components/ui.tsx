@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
-import { X, type LucideIcon } from 'lucide-react';
+import type { FormEvent, ReactNode } from 'react';
+import { KeyRound, ShieldCheck, X, type LucideIcon } from 'lucide-react';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import type { ConflictDetails } from '../services/workspace';
 
 interface ButtonProps {
   children: ReactNode;
@@ -46,9 +47,9 @@ export function Badge({ children, tone = 'neutral' }: { children: ReactNode; ton
   return <span className={`badge badge-${tone}`}>{children}</span>;
 }
 
-export function Progress({ value, color, className = '' }: { value: number; color?: string; className?: string }) {
+export function Progress({ value, color, className = '', label = 'Progress' }: { value: number; color?: string; className?: string; label?: string }) {
   const safe = Math.max(0, Math.min(100, Number.isFinite(value) ? value : 0));
-  return <div className={`progress ${className}`} role="progressbar" aria-valuenow={safe} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${safe}%`, background: color }} /></div>;
+  return <div className={`progress ${className}`} role="progressbar" aria-label={label} aria-valuenow={safe} aria-valuemin={0} aria-valuemax={100}><i style={{ width: `${safe}%`, background: color }} /></div>;
 }
 
 export function EmptyState({ title, text, action, icon: Icon }: { title: string; text: string; action?: ReactNode; icon?: LucideIcon }) {
@@ -77,8 +78,63 @@ export function Modal({ eyebrow = 'SEMESTER 5 WORKSPACE', title, onClose, childr
   return <div className="scrim" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <div className={`dialog ${wide ? 'dialog-wide' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref} tabIndex={-1}>
       <div className="dialog-head"><div><Eyebrow>{eyebrow}</Eyebrow><h2>{title}</h2></div><IconButton label="Close dialog" icon={X} onClick={onClose} /></div>
-      <div className="dialog-body">{children}</div>
-      {footer && <div className="dialog-foot">{footer}</div>}
+    <div className="dialog-body">{children}</div>
+    {footer && <div className="dialog-foot">{footer}</div>}
     </div>
   </div>;
+}
+
+export function ConflictDialog({ details, label, busy = false, onRetry, onDiscard }: { details: ConflictDetails; label?: string; busy?: boolean; onRetry: () => void; onDiscard: () => void }) {
+  const current = details.current ?? {};
+  const submitted = details.submitted ?? {};
+  const keys = Array.from(new Set([...Object.keys(current), ...Object.keys(submitted)]))
+    .filter((key) => key !== 'actor' && key !== 'expectedUpdatedAt')
+    .sort();
+  const rows = keys.map((key) => ({ key, current: displayValue(current[key]), yours: displayValue(submitted[key]) }))
+    .filter((row) => row.current !== row.yours);
+  return <Modal eyebrow="SAVE CONFLICT" title="Review conflicting changes" wide onClose={onDiscard}
+    footer={<><Button onClick={onDiscard} disabled={busy}>Discard</Button><Button variant="primary" onClick={onRetry} disabled={busy}>Retry with latest</Button></>}>
+    <p className="conflict-intro">{label ? `“${label}” was updated elsewhere. ` : ''}Compare the saved value with your change before retrying.</p>
+    {rows.length ? <div className="conflict-diff" role="table" aria-label="Conflict differences">
+      <div className="conflict-diff-head" role="row"><span role="columnheader">Field</span><span role="columnheader">Current value</span><span role="columnheader">Your change</span></div>
+      {rows.map((row) => <div className="conflict-diff-row" role="row" key={row.key}>
+        <span role="cell"><b>{humanize(row.key)}</b></span><span role="cell" className="conflict-current">{row.current}</span><span role="cell" className="conflict-yours">{row.yours}</span>
+      </div>)}
+    </div> : <p className="conflict-intro">The record changed in metadata only. Retrying will use the latest version.</p>}
+    <p className="conflict-timestamps">Expected {details.expectedUpdatedAt ? formatTimestamp(details.expectedUpdatedAt) : 'unknown'} · Current {details.currentUpdatedAt ? formatTimestamp(details.currentUpdatedAt) : 'unknown'}</p>
+  </Modal>;
+}
+
+function displayValue(value: unknown): string {
+  if (value === undefined || value === null || value === '') return '—';
+  if (Array.isArray(value)) return value.map((entry) => typeof entry === 'object' ? JSON.stringify(entry) : String(entry)).join(', ') || '—';
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+function formatTimestamp(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+}
+
+export function AccessGate({ busy = false, error, initialCode = '', onVerify }: { busy?: boolean; error?: string; initialCode?: string; onVerify: (code: string) => void }) {
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const code = String(new FormData(event.currentTarget).get('code') ?? '').trim();
+    if (code) onVerify(code);
+  };
+  return <main id="main-content" className="access-gate">
+    <div className="access-gate-card">
+      <span className="access-gate-icon"><KeyRound size={24} /></span>
+      <div className="eyebrow"><span className="eyebrow-rule" />CLOUD WORKSPACE</div>
+      <h1>Enter your invite code</h1>
+      <p>This shared workspace is invite-only. Verify your code to view and edit with your assigned role.</p>
+      <form onSubmit={submit} className="access-gate-form">
+        <label className="field"><span>Invite code</span><input name="code" required autoFocus autoComplete="one-time-code" defaultValue={initialCode} placeholder="Paste your invite code" aria-describedby={error ? 'gate-error' : 'gate-hint'} /></label>
+        {error ? <p className="access-gate-error" id="gate-error" role="alert">{error}</p> : <p className="access-gate-hint" id="gate-hint">Codes are kept in this browser session only.</p>}
+        <Button type="submit" variant="primary" disabled={busy}>{busy ? 'Verifying…' : 'Verify invite'}</Button>
+      </form>
+      <p className="access-gate-foot"><ShieldCheck size={13} /> Your role is verified by the server, not by a reported teammate name.</p>
+    </div>
+  </main>;
 }
