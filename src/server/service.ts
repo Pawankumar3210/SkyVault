@@ -164,6 +164,14 @@ export class WorkspaceService {
     return new Date().toISOString();
   }
 
+  private get cloudStorage() {
+    return this.objects.kind !== 'memory';
+  }
+
+  private get storageMode() {
+    return this.objects.kind === 'supabase' ? 'supabase' : this.objects.kind === 'gcs' ? 'gcs' : 'indexeddb';
+  }
+
   private async scan(input: ScanInput) {
     const result = await this.scanner.scan(input);
     if (!result.ok) throw new ApiError(400, 'FILE_REJECTED', result.message);
@@ -576,7 +584,7 @@ export class WorkspaceService {
       ...data,
       mimeType: scan.mimeType,
       path: 'pending',
-      storageMode: this.objects.kind === 'gcs' ? 'gcs' : 'indexeddb',
+      storageMode: this.storageMode,
       actor: { memberId: actor.actorMemberId, displayName: actor.actorDisplayName },
     }, this.now());
     const objectPath = PENDING_UPLOAD_PREFIX + buildObjectPath({
@@ -588,7 +596,7 @@ export class WorkspaceService {
     });
     document.storageObjectPath = objectPath;
     document.pendingPath = objectPath;
-    document.storageMode = this.objects.kind === 'gcs' ? 'gcs' : 'indexeddb';
+    document.storageMode = this.storageMode;
     await this.store.save(C.documents, document);
     const uploadUrl = await this.objects.createUploadUrl(document.storageObjectPath, scan.mimeType, this.config.uploadExpirySeconds);
     const usage = await this.usageBytes();
@@ -1270,7 +1278,7 @@ export class WorkspaceService {
     const snapshot = body.snapshot;
     if (!snapshot?.subjects || !snapshot.workItems || !snapshot.settings) throw new ApiError(400, 'VALIDATION_ERROR', 'The backup is missing workspace records.');
     await this.createBackup('before_import');
-    if (this.objects.kind === 'gcs') {
+    if (this.cloudStorage) {
       const currentDocuments = await this.store.list<DocumentRecord>(C.documents);
       const currentVersions = await this.store.list<DocumentVersion>(C.versions);
       for (const document of currentDocuments) {
@@ -1293,7 +1301,7 @@ export class WorkspaceService {
     for (const checklist of bundle.snapshot.checklists) await this.store.save(C.checklists, checklist);
     for (const activity of bundle.snapshot.activities) await this.store.save(C.activities, activity);
     for (const file of bundle.files) {
-      const document = { ...file.document, storageMode: this.objects.kind === 'gcs' ? 'gcs' as const : 'indexeddb' as const };
+      const document = { ...file.document, storageMode: this.storageMode };
       if (file.version) {
         await this.objects.save(file.version.storageObjectPath, file.bytes, file.version.mimeType);
         await this.store.save(C.versions, file.version);
@@ -1358,7 +1366,7 @@ export class WorkspaceService {
     for (const item of snapshot.workItems) await this.store.save(C.workItems, item);
     for (const task of snapshot.tasks ?? []) await this.store.save(C.tasks, task);
     for (const member of snapshot.members ?? []) await this.store.save(C.members, member);
-    if (this.objects.kind !== 'gcs') {
+    if (!this.cloudStorage) {
       const codeById = options.canonicalizePaths ? new Map(snapshot.subjects.map((subject) => [subject.id, subject.code])) : null;
       for (const document of snapshot.documents ?? []) {
         await this.store.save(C.documents, codeById ? {
@@ -1377,7 +1385,7 @@ export class WorkspaceService {
     for (const checklist of snapshot.checklists ?? []) await this.store.save(C.checklists, checklist);
     for (const activity of snapshot.activities ?? []) await this.store.save(C.activities, activity);
     await this.store.save(C.settings, { ...defaultSettings(this.now()), ...snapshot.settings, id: 'workspace' });
-    return this.objects.kind === 'gcs' && snapshot.documents ? snapshot.documents.length : 0;
+    return this.cloudStorage && snapshot.documents ? snapshot.documents.length : 0;
   }
 
   private async applyArchive(manifest: BackupManifest, bytesBySha: Map<string, Uint8Array>) {

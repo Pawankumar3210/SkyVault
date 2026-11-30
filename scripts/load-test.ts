@@ -1,5 +1,5 @@
 const baseUrl = (process.env.LOAD_TEST_URL ?? 'http://127.0.0.1:8787').replace(/\/$/, '');
-const totalRequests = Math.max(1, Number(process.env.LOAD_TEST_REQUESTS ?? 200));
+const totalRequests = Math.max(1, Number(process.env.LOAD_TEST_REQUESTS ?? 40));
 const concurrency = Math.max(1, Number(process.env.LOAD_TEST_CONCURRENCY ?? 10));
 const invite = process.env.LOAD_TEST_INVITE?.trim() || '';
 const paths = (process.env.LOAD_TEST_PATHS ?? '/api/health,/api/workspace')

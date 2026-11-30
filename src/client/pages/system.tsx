@@ -89,6 +89,6 @@ export function SettingsPage({ snapshot, demo, busy, actions, readOnly = false }
         {!readOnly && <div className="data-row-settings danger-zone"><span className="archive-icon"><Trash2 size={17} /></span><div><b>Clear workspace</b><small>Remove all workspace records. This requires explicit confirmation.</small></div><Button variant="danger" disabled={busy} onClick={() => { if (window.confirm('Type CLEAR WORKSPACE in the next prompt to confirm permanent removal.')) { const value = window.prompt('Type CLEAR WORKSPACE to confirm'); if (value === 'CLEAR WORKSPACE') void actions.clearWorkspace(); } }}>Clear</Button></div>}
       </div></Panel>
     </div>
-    <p className="identity-note">Current mode: <b>{demo ? 'Demo Mode · IndexedDB' : 'Cloud Mode · Firestore + Cloud Storage'}</b>. Cloud mode uses server-issued signed URLs and never exposes service account credentials to the browser.</p>
+    <p className="identity-note">Current mode: <b>{demo ? 'Demo Mode · IndexedDB' : 'Cloud Mode · remote database + private storage'}</b>. Cloud mode uses server-issued signed URLs and never exposes provider credentials to the browser.</p>
   </>;
 }

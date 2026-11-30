@@ -1,12 +1,17 @@
 import { parseInviteCodes, type AuthSettings, type InviteRecord } from './auth';
 
+export type CloudProvider = 'gcp' | 'supabase';
+
 export interface AppConfig extends AuthSettings {
   nodeEnv: string;
   port: number;
+  cloudProvider: CloudProvider;
   projectId: string;
   bucket: string;
   region: string;
   credentialsJson: string;
+  supabaseUrl: string;
+  supabaseKey: string;
   maxFileSizeMb: number;
   storageSoftLimitMb: number;
   uploadWarningPercentage: number;
@@ -40,24 +45,46 @@ function booleanFrom(value: string | undefined, fallback: boolean): boolean {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const mode = env.APP_MODE === 'cloud' ? 'cloud' : 'demo';
   const problems: string[] = [];
+  const requestedProvider = env.CLOUD_PROVIDER?.trim().toLowerCase();
+  const cloudProvider: CloudProvider = requestedProvider === 'gcp' || requestedProvider === 'supabase'
+    ? requestedProvider
+    : env.SUPABASE_URL?.trim()
+      ? 'supabase'
+      : 'gcp';
   const credentialsJson = env.GOOGLE_APPLICATION_CREDENTIALS_JSON?.trim() ?? '';
+  const supabaseUrl = env.SUPABASE_URL?.trim() ?? '';
+  const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY?.trim() ?? '';
   const authFlag = env.AUTH_REQUIRED?.trim().toLowerCase();
   const authRequired = mode === 'cloud' && authFlag !== 'false';
   const invites = mode === 'cloud' ? parseInviteCodes(env.INVITE_CODES, problems) : [];
   if (mode === 'cloud') {
     if (authFlag && authFlag !== 'true' && authFlag !== 'false') problems.push('AUTH_REQUIRED must be true or false.');
     if (authRequired && invites.length === 0) problems.push('AUTH_REQUIRED is enabled but INVITE_CODES has no valid invite codes.');
-    if (!env.GCP_PROJECT_ID?.trim()) problems.push('GCP_PROJECT_ID is missing.');
-    if (!env.GCS_BUCKET_NAME?.trim()) problems.push('GCS_BUCKET_NAME is missing.');
-    if (!credentialsJson) problems.push('GOOGLE_APPLICATION_CREDENTIALS_JSON is missing.');
-    else {
-      try {
-        const parsed = JSON.parse(credentialsJson) as { client_email?: string; private_key?: string };
-        if (!parsed.client_email || !parsed.private_key) {
-          problems.push('Service account JSON must include client_email and private_key.');
+    if (cloudProvider === 'supabase') {
+      if (!supabaseUrl) problems.push('SUPABASE_URL is missing.');
+      else {
+        try {
+          const parsed = new URL(supabaseUrl);
+          if (!['http:', 'https:'].includes(parsed.protocol)) problems.push('SUPABASE_URL must use http or https.');
+        } catch {
+          problems.push('SUPABASE_URL is not a valid URL.');
         }
-      } catch {
-        problems.push('GOOGLE_APPLICATION_CREDENTIALS_JSON is not valid JSON.');
+      }
+      if (!supabaseKey) problems.push('SUPABASE_SERVICE_ROLE_KEY is missing.');
+      if (!env.SUPABASE_STORAGE_BUCKET?.trim()) problems.push('SUPABASE_STORAGE_BUCKET is missing.');
+    } else {
+      if (!env.GCP_PROJECT_ID?.trim()) problems.push('GCP_PROJECT_ID is missing.');
+      if (!env.GCS_BUCKET_NAME?.trim()) problems.push('GCS_BUCKET_NAME is missing.');
+      if (!credentialsJson) problems.push('GOOGLE_APPLICATION_CREDENTIALS_JSON is missing.');
+      else {
+        try {
+          const parsed = JSON.parse(credentialsJson) as { client_email?: string; private_key?: string };
+          if (!parsed.client_email || !parsed.private_key) {
+            problems.push('Service account JSON must include client_email and private_key.');
+          }
+        } catch {
+          problems.push('GOOGLE_APPLICATION_CREDENTIALS_JSON is not valid JSON.');
+        }
       }
     }
   }
@@ -65,10 +92,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     mode,
     nodeEnv: env.NODE_ENV ?? 'development',
     port: numberFrom(env.PORT, 8787),
+    cloudProvider,
     projectId: env.GCP_PROJECT_ID?.trim() ?? '',
-    bucket: env.GCS_BUCKET_NAME?.trim() ?? '',
+    bucket: (cloudProvider === 'supabase' ? env.SUPABASE_STORAGE_BUCKET : env.GCS_BUCKET_NAME)?.trim() ?? '',
     region: env.GCP_REGION?.trim() || 'us-central1',
     credentialsJson,
+    supabaseUrl,
+    supabaseKey,
     maxFileSizeMb: numberFrom(env.MAX_FILE_SIZE_MB, 10),
     storageSoftLimitMb: numberFrom(env.WORKSPACE_STORAGE_SOFT_LIMIT_MB, 500),
     uploadWarningPercentage: numberFrom(env.UPLOAD_WARNING_PERCENTAGE, 70),

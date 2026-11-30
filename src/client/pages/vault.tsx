@@ -72,7 +72,7 @@ export function VaultPage({ snapshot, actions, busy, progress, queuedCount = 0, 
 
     <Panel className="storage-panel">
       <span className="storage-symbol"><Cloud size={20} /></span>
-      <div className="storage-copy"><b>{demo ? 'Browser vault active' : 'Private Cloud Storage connected'}</b><p>{demo ? 'Demo files stay in this browser and are never presented as cloud uploads.' : 'Objects are private. Uploads and downloads use short-lived signed URLs generated on the server.'}</p><Progress value={used} /><div className="storage-meta"><span>{formatBytes(storage)} of {snapshot.settings.storageSoftLimitMb} MB soft limit</span><span>{snapshot.documents.filter((doc) => doc.status === 'ready' && !doc.isDeleted).length} files</span></div></div>
+      <div className="storage-copy"><b>{demo ? 'Browser vault active' : 'Private cloud storage connected'}</b><p>{demo ? 'Demo files stay in this browser and are never presented as cloud uploads.' : 'Objects are private. Uploads and downloads use short-lived signed URLs generated on the server.'}</p><Progress value={used} /><div className="storage-meta"><span>{formatBytes(storage)} of {snapshot.settings.storageSoftLimitMb} MB soft limit</span><span>{snapshot.documents.filter((doc) => doc.status === 'ready' && !doc.isDeleted).length} files</span></div></div>
       <div className="storage-figure"><strong>{used}%</strong><small>used</small></div>
     </Panel>
 

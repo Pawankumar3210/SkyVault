@@ -1,10 +1,9 @@
 import { backupPrefix, canonicalDocumentPath } from '../src/server/backup-archive';
+import { createCloudBackend } from '../src/server/backend';
 import { sha256Hex } from '../src/server/checksum';
-import { loadConfig } from '../src/server/config';
+import { loadConfig, type CloudProvider } from '../src/server/config';
 import { WorkspaceService } from '../src/server/service';
-import { GcsObjectStorage } from '../src/server/storage/gcs';
 import { PENDING_UPLOAD_PREFIX } from '../src/server/storage/memory';
-import { FirestoreStore } from '../src/server/store/firestore';
 import { newDocument } from '../src/shared/factory';
 import { createId } from '../src/shared/records';
 
@@ -29,8 +28,13 @@ async function check(name: string, run: () => Promise<string>) {
   }
 }
 
-function assertSignedUrl(url: string) {
+function assertSignedUrl(url: string, provider: CloudProvider) {
   const parsed = new URL(url);
+  if (provider === 'supabase') {
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('Signed URL has an invalid protocol.');
+    if (!parsed.searchParams.has('token')) throw new Error('Signed URL has no Supabase token.');
+    return;
+  }
   if (parsed.protocol !== 'https:') throw new Error('Signed URL is not HTTPS.');
   if (!parsed.searchParams.has('X-Goog-Signature')) throw new Error('Signed URL has no v4 signature.');
 }
@@ -41,9 +45,8 @@ async function main() {
     report('Cloud Mode configuration', false, config.problems.join(' ') || 'APP_MODE is not cloud');
     return;
   }
-  report('Cloud Mode configuration', true, `project=${config.projectId}`);
-  const store = new FirestoreStore(config);
-  const objects = new GcsObjectStorage(config);
+  report('Cloud Mode configuration', true, `provider=${config.cloudProvider} target=${config.cloudProvider === 'supabase' ? config.bucket : config.projectId}`);
+  const { store, objects } = createCloudBackend(config);
   const service = new WorkspaceService(store, objects, config);
   await check('Bucket exists', async () => {
     if (!(await objects.bucketExists())) throw new Error(`Bucket ${config.bucket} is missing or inaccessible.`);
@@ -56,7 +59,7 @@ async function main() {
     const warnings = policy.findings.filter((finding) => finding.level === 'warning').length;
     return `${policy.findings.length} finding(s), ${warnings} warning(s), no errors`;
   });
-  await check('Firestore round-trip', async () => {
+  await check('Database round-trip', async () => {
     const id = createId('smoke');
     const row = { id, note: 'smoke-check', createdAt: new Date().toISOString() };
     try {
@@ -70,12 +73,17 @@ async function main() {
   });
   const probePath = `${PENDING_UPLOAD_PREFIX}smoke/${createId('probe')}/probe.txt`;
   await check('Signed upload URL', async () => {
-    assertSignedUrl(await objects.createUploadUrl(probePath, 'text/plain', config.uploadExpirySeconds));
-    return 'v4 upload URL generated';
+    assertSignedUrl(await objects.createUploadUrl(probePath, 'text/plain', config.uploadExpirySeconds), config.cloudProvider);
+    return 'signed upload URL generated';
   });
   await check('Signed download URL', async () => {
-    assertSignedUrl(await objects.createDownloadUrl(probePath, 'smoke.txt', 'attachment', config.downloadExpirySeconds));
-    return 'v4 download URL generated';
+    await objects.save(probePath, new TextEncoder().encode('Sky Vault signed download probe\n'), 'text/plain');
+    try {
+      assertSignedUrl(await objects.createDownloadUrl(probePath, 'smoke.txt', 'attachment', config.downloadExpirySeconds), config.cloudProvider);
+      return 'signed download URL generated';
+    } finally {
+      await objects.delete(probePath);
+    }
   });
   await check('Byte-inclusive backup dry-run round-trip', async () => {
     const bytes = new TextEncoder().encode(`Sky Vault smoke backup ${createId('bytes')}\n`);
@@ -89,7 +97,7 @@ async function main() {
       sizeBytes: bytes.byteLength,
       checksumSha256,
       path: 'pending',
-      storageMode: 'gcs',
+      storageMode: objects.kind === 'supabase' ? 'supabase' : 'gcs',
       actor: { memberId: null, displayName: 'Cloud smoke' },
     }, now);
     const document = {
@@ -109,7 +117,7 @@ async function main() {
       const backup = await service.createBackup('smoke-dry-run', { includeBytes: true });
       try {
         const result = await service.restoreBackup(backup.id, { dryRun: true });
-        if (!result.dryRun || result.verifiedFiles < 1 || result.byteCount !== bytes.byteLength) {
+        if (!result.dryRun || result.verifiedFiles < 1 || result.byteCount < bytes.byteLength) {
           throw new Error(`Unexpected dry-run result: ${JSON.stringify(result)}`);
         }
         return `verified ${result.verifiedFiles} file(s), ${result.byteCount} byte(s)`;

@@ -140,7 +140,7 @@ export interface DocumentRecord {
   displayName: string;
   originalName: string;
   storageObjectPath: string;
-  storageMode: 'indexeddb' | 'gcs';
+  storageMode: 'indexeddb' | 'gcs' | 'supabase';
   subjectId: string | null;
   workItemId: string | null;
   templateId: string | null;

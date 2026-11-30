@@ -625,7 +625,7 @@ export function App() {
               await putSignedFile(prepared.uploadUrl, file, inspection.mimeType, setUploadProgress);
               await request(`/documents/${prepared.document.id}/complete`, { method: 'POST', body: JSON.stringify({ actor: reportedActor }) });
               await refresh();
-              notify(`${file.name} uploaded to Cloud Storage`);
+              notify(`${file.name} uploaded to secure cloud storage`);
               created.push(prepared.document);
             } catch (cause) {
               if (cause instanceof WorkspaceError && (cause.code === 'NETWORK_ERROR' || cause.status === 429)) {

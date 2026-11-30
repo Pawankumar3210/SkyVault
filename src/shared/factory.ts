@@ -109,7 +109,7 @@ export function newMember(input: MemberInput, now: string): TeamMember {
 }
 
 export function newDocument(
-  input: DocumentMetaInput & { id?: string; path: string; storageMode: 'indexeddb' | 'gcs'; actor: ActorContext },
+  input: DocumentMetaInput & { id?: string; path: string; storageMode: 'indexeddb' | 'gcs' | 'supabase'; actor: ActorContext },
   now: string,
 ): DocumentRecord {
   return {

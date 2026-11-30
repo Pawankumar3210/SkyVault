@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { AuditLog } from '../src/server/audit';
+import { createCloudBackend } from '../src/server/backend';
 import {
   authMiddleware,
   effectiveAuthRequired,
@@ -17,11 +18,8 @@ import { loadConfig, type AppConfig } from '../src/server/config';
 import { ApiError, ok } from '../src/server/http';
 import { logStructuredError, observe, RequestMetrics, requestId, routeTemplate } from '../src/server/observability';
 import { WorkspaceService } from '../src/server/service';
-import { MemoryObjectStorage } from '../src/server/storage/memory';
-import { GcsObjectStorage } from '../src/server/storage/gcs';
-import type { ObjectStorage } from '../src/server/storage/memory';
+import { MemoryObjectStorage, type ObjectStorage } from '../src/server/storage/memory';
 import { MemoryStore, type DataStore } from '../src/server/store/memory';
-import { FirestoreStore } from '../src/server/store/firestore';
 import { pageItems } from '../src/shared/records';
 import { ROLES, type Role } from '../src/shared/roles';
 
@@ -36,8 +34,9 @@ export interface CreateAppDeps {
 export function createApp(deps: CreateAppDeps = {}) {
   const config = deps.config ?? loadConfig();
   const cloudReady = config.mode === 'cloud' && config.problems.length === 0;
-  const store = deps.store ?? (cloudReady ? new FirestoreStore(config) : new MemoryStore());
-  const objects: ObjectStorage = deps.objects ?? (cloudReady ? new GcsObjectStorage(config) : new MemoryObjectStorage());
+  const backend = cloudReady ? createCloudBackend(config) : { store: new MemoryStore(), objects: new MemoryObjectStorage() };
+  const store = deps.store ?? backend.store;
+  const objects: ObjectStorage = deps.objects ?? backend.objects;
   const audit = deps.audit ?? new AuditLog(store, config.auditRetentionDays);
   const metrics = deps.metrics ?? new RequestMetrics();
   const service = new WorkspaceService(store, objects, config, audit);
@@ -111,6 +110,7 @@ export function createApp(deps: CreateAppDeps = {}) {
 
   app.get('/api/health', (_req, res) => send(res, {
     mode: config.mode,
+    provider: config.cloudProvider,
     configured: config.problems.length === 0,
     problems: config.problems,
     storage: objects.kind,
@@ -210,10 +210,14 @@ export function createApp(deps: CreateAppDeps = {}) {
 
   app.use((_req, _res, next) => next(new ApiError(404, 'NOT_FOUND', 'API route not found.')));
   app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
-    const apiError = error instanceof ApiError ? error : new ApiError(500, 'INTERNAL_ERROR', 'Something went wrong. Please try again.');
+    const detail = error instanceof Error ? error.message : typeof error === 'string' ? error : 'Unknown error';
+    const apiError = error instanceof ApiError
+      ? error
+      : new ApiError(500, 'INTERNAL_ERROR', config.nodeEnv === 'production' ? 'Something went wrong. Please try again.' : `Cloud request failed: ${detail}`);
     if (apiError.status >= 500) res.locals.auditOutcome = 'error';
     if (!(error instanceof ApiError)) {
       logStructuredError({ requestId: requestId(req), method: req.method, route: routeTemplate(req), status: apiError.status, code: apiError.code });
+      if (config.nodeEnv !== 'production') console.error(JSON.stringify({ event: 'error_detail', requestId: requestId(req), message: detail }));
     }
     res.status(apiError.status).json({ success: false, error: { code: apiError.code, message: apiError.message, ...(apiError.details ? { details: apiError.details } : {}) } });
   });

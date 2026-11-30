@@ -42,7 +42,7 @@ export interface CleanupResult {
 }
 
 export interface ObjectStorage {
-  kind: 'memory' | 'gcs';
+  kind: 'memory' | 'gcs' | 'supabase';
   createUploadUrl(path: string, contentType: string, expiresSeconds: number): Promise<string>;
   createDownloadUrl(path: string, fileName: string, disposition: 'inline' | 'attachment', expiresSeconds: number): Promise<string>;
   readHead(path: string, length: number): Promise<Uint8Array | null>;

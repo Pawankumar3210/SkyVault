@@ -29,6 +29,23 @@ export function analyzeBackupPolicy(config: AppConfig, found: boolean, metadata:
     return { bucket: config.bucket, checkedAt, found, ok: false, versioningRequired: config.backupVersioningRequired, backupRetentionDays: config.backupRetentionDays, findings, metadata };
   }
 
+  if (config.cloudProvider === 'supabase') {
+    if (metadata.publicAccessPrevention !== 'enforced') {
+      add('PUBLIC_BUCKET', 'error', 'Supabase Storage bucket must be private.');
+    }
+    add('SUPABASE_STORAGE', 'info', 'Private Supabase Storage bucket connected; backups remain server-side.');
+    return {
+      bucket: config.bucket,
+      checkedAt,
+      found,
+      ok: !findings.some((finding) => finding.level === 'error'),
+      versioningRequired: false,
+      backupRetentionDays: config.backupRetentionDays,
+      findings,
+      metadata,
+    };
+  }
+
   if (!metadata.versioningEnabled) {
     add('VERSIONING_DISABLED', config.backupVersioningRequired ? 'error' : 'warning', 'Bucket versioning is disabled; deleted or overwritten archive objects cannot be recovered.');
   }

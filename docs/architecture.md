@@ -7,15 +7,15 @@ flowchart LR
   Browser[React + TypeScript + Vite]
   Static[Vercel static output: dist]
   Function[Express REST API on one Vercel Function]
-  Firestore[(Firestore default database)]
-  GCS[(Private Google Cloud Storage bucket)]
+  DB[(Cloud database: Supabase Postgres or Firestore)]
+  Bucket[(Private cloud bucket: Supabase Storage or GCS)]
   IDB[(IndexedDB: Demo Mode records and file blobs)]
   Browser --> Static
   Browser -->|Cloud Mode REST| Function
   Browser -->|Demo Mode| IDB
-  Function --> Firestore
-  Function --> GCS
-  Browser -->|short-lived signed upload/download URL| GCS
+  Function --> DB
+  Function --> Bucket
+  Browser -->|short-lived signed upload/download URL| Bucket
 ```
 
 ## Responsibilities
@@ -23,9 +23,9 @@ flowchart LR
 - **Vercel static output:** serves the Vite frontend and SPA fallback routes.
 - **Express API:** validates requests with shared Zod schemas, enforces invite roles at the HTTP boundary, applies upload constraints, global rate limits, and per-invite quotas, runs business rules, creates signed URLs, emits structured JSON request logs, and exposes per-instance metrics.
  `createApp(deps?)` builds an isolated app with injectable config, store, objects, audit, and metrics; the default export calls it once for Vercel. There is no production `listen()` call.
-- **Firestore:** stores subject, work, task, teammate, document metadata, template, checklist, activity, notification, and setting records, plus small backup pointers (or legacy metadata snapshots) in `workspaceBackups` and security audit entries in the separate `securityAuditLog` collection. The Admin SDK is server-only. Firestore client rules deny direct client access.
-- **Cloud Storage:** stores file bytes in a private bucket. Firestore stores object paths and metadata only. Uploads use the server-generated `pending/uploads/` prefix until completion; cleanup only removes stale, unreferenced objects under that prefix. Byte-inclusive backups write `backups/{id}/manifest.json` plus deduplicated `files/{sha256}.bin` objects. Bucket metadata is read only for policy findings; the application never changes bucket settings.
-- **IndexedDB:** provides persistent browser-local records and files in Demo Mode. Demo files are never represented as GCS objects.
+- **Cloud database:** Supabase Postgres `workspace_records` (or Firestore for the optional GCP provider) stores subject, work, task, teammate, document metadata, template, checklist, activity, notification, and setting records, plus small backup pointers (or legacy metadata snapshots) and security audit entries. Provider admin credentials and service-role keys are server-only.
+- **Cloud bucket:** Supabase Storage (or GCS) stores file bytes in a private bucket. The database stores object paths and metadata only. Uploads use the server-generated `pending/uploads/` prefix until completion; cleanup only removes stale, unreferenced objects under that prefix. Byte-inclusive backups write `backups/{id}/manifest.json` plus deduplicated `files/{sha256}.bin` objects. Bucket metadata is read only for policy findings; the application never changes bucket settings.
+- **IndexedDB:** provides persistent browser-local records and files in Demo Mode. Demo files are never represented as cloud objects.
 
 ## Data flow
 

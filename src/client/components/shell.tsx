@@ -118,7 +118,7 @@ export function Shell(props: ShellProps) {
 
       <div className="sidebar-foot">
         <Link className={`nav-link ${section === 'settings' ? 'is-active' : ''}`} to="/settings" onClick={() => { setMobileNav(false); setSearchOpen(false); setQuickOpen(false); setNotificationsOpen(false); }} onMouseEnter={() => prefetch?.('settings')} onFocus={() => prefetch?.('settings')} aria-label="Settings" title="Settings" data-tooltip="Settings"><Settings size={16} strokeWidth={1.8} /><span>Settings</span></Link>
-        <div className="mode-tile"><span className={`mode-symbol ${demo ? 'is-demo' : ''}`}><Cloud size={16} /></span><span><b>{demo ? 'Demo mode' : 'Cloud mode'}</b><small>{demo ? 'Stored in this browser' : 'Firestore + Cloud Storage'}</small></span><i className={demo ? 'is-demo' : ''} /></div>
+        <div className="mode-tile"><span className={`mode-symbol ${demo ? 'is-demo' : ''}`}><Cloud size={16} /></span><span><b>{demo ? 'Demo mode' : 'Cloud mode'}</b><small>{demo ? 'Stored in this browser' : 'Remote database + storage'}</small></span><i className={demo ? 'is-demo' : ''} /></div>
         {!demo && role && <div className="role-badge" aria-label={`Verified role: ${role}`}><ShieldCheck size={13} />Verified: {humanRole(role)}</div>}
       </div>
     </aside>

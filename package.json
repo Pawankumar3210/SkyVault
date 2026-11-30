@@ -4,9 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n web,api -c cyan,magenta \"vite\" \"tsx watch src/server/dev.ts\"",
+    "dev": "concurrently -n web,api -c cyan,magenta \"vite\" \"node --watch --env-file-if-exists=.env --import tsx src/server/dev.ts\"",
     "dev:web": "vite",
-    "dev:api": "tsx watch src/server/dev.ts",
+    "dev:api": "node --watch --env-file-if-exists=.env --import tsx src/server/dev.ts",
     "build": "tsc -p tsconfig.server.json --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
@@ -14,9 +14,9 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "test:a11y": "playwright test -g accessibility",
-    "test:cloud": "tsx scripts/smoke-cloud.ts",
+    "test:cloud": "node --env-file-if-exists=.env --import tsx scripts/smoke-cloud.ts",
     "test:load": "tsx scripts/load-test.ts",
-    "seed:cloud": "tsx scripts/seed-cloud.ts"
+    "seed:cloud": "node --env-file-if-exists=.env --import tsx scripts/seed-cloud.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
@@ -32,6 +32,7 @@
     "@radix-ui/react-switch": "^1.2.6",
     "@radix-ui/react-tabs": "^1.1.13",
     "@radix-ui/react-tooltip": "^1.2.8",
+    "@supabase/supabase-js": "^2.119.2",
     "@tanstack/react-query": "^5.90.7",
     "@tanstack/react-virtual": "^3.14.28",
     "class-variance-authority": "^0.7.1",
