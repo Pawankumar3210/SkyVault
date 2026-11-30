@@ -73,7 +73,7 @@ export function RecordForm({ kind, target, snapshot, busy, onClose, onSubmit }: 
       {kind === 'template' && <>
         <Input name="name" label="Template name" required placeholder="e.g. Project report format" />
         <div className="form-row"><Select name="templateCategory" label="Category" defaultValue="project_report"><option value="project_report">Project report</option><option value="project_presentation">Project presentation</option><option value="assignment">Assignment</option><option value="laboratory_report">Laboratory report</option><option value="research_paper">Research paper</option><option value="other">Other</option></Select>
-          <Select name="subjectId" label="Subject" defaultValue=""><option value="">All subjects</option>{subjects.map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</Select></div>
+          <Select name="subjectId" label="Subject" defaultValue=""><option value="">All subjects</option>{subjects.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</Select></div>
         <Input name="source" label="Source / faculty" placeholder="e.g. Department of Computer Science" />
         <div className="form-row"><Input name="versionLabel" label="Version" defaultValue="1" /><label className="field field-check"><input name="isOfficial" type="checkbox" /><span>Official college template</span></label></div>
         <Input name="description" label="Description" placeholder="What this template is for" />
